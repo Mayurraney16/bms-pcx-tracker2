@@ -144,7 +144,7 @@ PRASADS_BASE_URL = (
     f"prasads-multiplex-hyderabad/buytickets/{VENUE_CODE}/{{date}}"
 )
 
-CHECK_INTERVAL_SECONDS = int(cfg("BMS_CHECK_INTERVAL", "polling_interval_seconds", "15"))
+CHECK_INTERVAL_SECONDS = int(cfg("BMS_CHECK_INTERVAL", "polling_interval_seconds", "10"))
 OFFLINE_RETRY_SECONDS = 30
 HEADLESS = cfg("BMS_HEADLESS", "headless", "true").lower() != "false"
 
@@ -342,9 +342,9 @@ def send_twilio_message(message: str, whatsapp: bool = False) -> bool:
 
 def send_alert(message: str, click_url: str = "") -> bool:
     play_desktop_alert()
-    print("\n" + "=" * 72)
-    print(message)
-    print("=" * 72 + "\n")
+    print("\n" + "=" * 72, flush=True)
+    print(message, flush=True)
+    print("=" * 72 + "\n", flush=True)
 
     if ALERT_MODE == "telegram":
         return send_telegram_alert(message)
@@ -366,20 +366,54 @@ def send_alert(message: str, click_url: str = "") -> bool:
 # BOOKMYSHOW PARSING (CURL_CFFI PRIMARY + PLAYWRIGHT FALLBACK)
 # ==============================================================================
 
+STEALTH_PROFILES = [
+    {
+        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+        "viewport": {"width": 1920, "height": 1080},
+        "cffi": "chrome136",
+    },
+    {
+        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "viewport": {"width": 1440, "height": 900},
+        "cffi": "chrome131",
+    },
+    {
+        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "viewport": {"width": 1536, "height": 864},
+        "cffi": "chrome124",
+    },
+]
+
+STEALTH_INIT_SCRIPT = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+Object.defineProperty(navigator, 'languages', {get: () => ['en-IN', 'en-US', 'en']});
+if (!window.chrome) {
+    window.chrome = {runtime: {}};
+}
+"""
+
+
 def extract_initial_state(html_text: str) -> Optional[dict]:
+    """Extract window.__INITIAL_STATE__ JSON object cleanly from BookMyShow HTML."""
     if not HAS_BS4:
         return None
     soup = BeautifulSoup(html_text, "html.parser")
+    decoder = json.JSONDecoder()
+    marker = "window.__INITIAL_STATE__"
     for s in soup.find_all("script"):
         txt = s.text or ""
-        marker = "window.__INITIAL_STATE__ = "
         idx = txt.find(marker)
-        if idx != -1:
-            raw = txt[idx + len(marker):].strip().rstrip(";").strip()
-            try:
-                return json.loads(raw)
-            except Exception:
-                continue
+        if idx == -1:
+            continue
+        brace_idx = txt.find("{", idx)
+        if brace_idx == -1:
+            continue
+        try:
+            obj, _ = decoder.raw_decode(txt, brace_idx)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            continue
     return None
 
 
@@ -424,55 +458,53 @@ def parse_shows_from_initial_state(state: dict, date_code: str) -> List[Dict[str
     return results
 
 
-def fetch_via_cffi(url: str, date_code: str) -> Tuple[str, List[Dict[str, object]]]:
-    """Returns (status, shows) where status is 'ok', 'blocked', or 'error'."""
-    if not HAS_CURL_CFFI:
-        return "error", []
-    try:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Sec-Fetch-Dest": "document",
-            "Sec-Fetch-Mode": "navigate",
-            "Sec-Fetch-Site": "none",
-            "Sec-Fetch-User": "?1",
-            "Upgrade-Insecure-Requests": "1",
-        }
-        session = cffi_requests.Session()
-        r = session.get(url, impersonate="chrome120", headers=headers, timeout=15)
-        if r.status_code in (403, 429, 503):
-            log.warning("BookMyShow returned HTTP %s (possible Cloudflare block) on %s", r.status_code, date_code)
-            return "blocked", []
-        if r.status_code != 200:
-            log.warning("BookMyShow returned HTTP %s for %s", r.status_code, date_code)
-            return "error", []
-        if "just a moment" in r.text[:2000].lower() or "attention required" in r.text[:2000].lower():
-            log.warning("Cloudflare challenge page detected on %s", date_code)
-            return "blocked", []
-        state = extract_initial_state(r.text)
-        if not state:
-            log.warning("Could not parse __INITIAL_STATE__ for %s (page layout or block).", date_code)
-            return "blocked", []
-        return "ok", parse_shows_from_initial_state(state, date_code)
-    except Exception as exc:
-        log.warning("curl_cffi request failed for %s: %s", date_code, exc)
-        return "error", []
+def is_cloudflare_challenge(text: str) -> bool:
+    low = text[:2500].lower()
+    return "just a moment" in low or "attention required" in low
 
 
-def fetch_via_playwright(url: str, date_code: str, browser=None) -> List[Dict[str, object]]:
-    """Fallback browser check with stealth parameters if curl_cffi is blocked by Cloudflare."""
-    if not HAS_PLAYWRIGHT:
-        log.warning("Playwright not installed; cannot run browser fallback.")
-        return []
-    shows: List[Dict[str, object]] = []
-    own_browser = False
-    p_inst = None
-    try:
-        if browser is None:
-            p_inst = sync_playwright().start()
-            browser = p_inst.chromium.launch(
-                headless=True,
+class ShowFetcher:
+    """Persistent curl_cffi + Playwright Chromium fetcher that preserves Cloudflare cookies."""
+
+    def __init__(self) -> None:
+        self.profile_idx = 0
+        self.cffi_session = cffi_requests.Session() if HAS_CURL_CFFI else None
+        self.cffi_failures = 0
+        self.cffi_cooldown_until = 0.0
+        self.last_cf_clearance = ""
+        self.logged_cache_header = False
+
+        self.pw_inst = None
+        self.browser = None
+        self.context = None
+
+    def _current_profile(self) -> Dict[str, object]:
+        return STEALTH_PROFILES[self.profile_idx % len(STEALTH_PROFILES)]
+
+    def _log_cache_header(self, headers: dict, source: str) -> None:
+        if self.logged_cache_header or not headers:
+            return
+        lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+        cf_cache = lowered.get("cf-cache-status", "")
+        cache_ctrl = lowered.get("cache-control", "")
+        age = lowered.get("age", "")
+        if cf_cache or age:
+            log.info(
+                "BMS CDN headers (%s): cf-cache-status=%s, age=%s, cache-control=%s",
+                source,
+                cf_cache or "none",
+                age or "none",
+                cache_ctrl or "none",
+            )
+            self.logged_cache_header = True
+
+    def _ensure_browser(self) -> None:
+        if not HAS_PLAYWRIGHT or self.browser is not None:
+            return
+        try:
+            self.pw_inst = sync_playwright().start()
+            self.browser = self.pw_inst.chromium.launch(
+                headless=HEADLESS,
                 args=[
                     "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",
@@ -480,36 +512,159 @@ def fetch_via_playwright(url: str, date_code: str, browser=None) -> List[Dict[st
                     "--disable-gpu",
                 ],
             )
-            own_browser = True
+        except Exception as exc:
+            log.warning("Could not start Playwright browser: %s", exc)
+            self.browser = None
 
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            ),
-            viewport={"width": 1920, "height": 1080},
+    def _ensure_context(self) -> None:
+        self._ensure_browser()
+        if self.browser is None or self.context is not None:
+            return
+        prof = self._current_profile()
+        self.context = self.browser.new_context(
+            user_agent=str(prof["ua"]),
+            viewport=prof["viewport"],
             locale="en-IN",
             timezone_id="Asia/Kolkata",
         )
-        context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        page = context.new_page()
-        try:
-            page.goto(url, wait_until="domcontentloaded", timeout=20000)
-            page.wait_for_timeout(1500)
-            if date_code not in page.url:
-                return []
-            title = (page.title() or "").lower()
-            if "just a moment" in title or "attention required" in title:
-                log.warning("Playwright also hit Cloudflare challenge on %s.", date_code)
-                return []
-            html = page.content()
-            state = extract_initial_state(html)
-            if state:
-                return parse_shows_from_initial_state(state, date_code)
+        self.context.add_init_script(STEALTH_INIT_SCRIPT)
 
-            # DOM text fallback if __INITIAL_STATE__ wasn't embedded
+    def _rotate_context(self) -> None:
+        """Discard blocked browser cookies/fingerprint and rotate to next stealth profile."""
+        if self.context is not None:
+            try:
+                self.context.close()
+            except Exception:
+                pass
+            self.context = None
+        self.profile_idx = (self.profile_idx + 1) % len(STEALTH_PROFILES)
+        self._ensure_context()
+
+    def _sync_cookies_to_cffi(self) -> None:
+        """Share newly earned Cloudflare clearance cookies with curl_cffi."""
+        if self.cffi_session is None or self.context is None:
+            return
+        try:
+            cookies = self.context.cookies("https://in.bookmyshow.com")
+            cf_val = next((c["value"] for c in cookies if c["name"] == "cf_clearance"), "")
+            for c in cookies:
+                self.cffi_session.cookies.set(
+                    c["name"],
+                    c["value"],
+                    domain=c.get("domain", ".bookmyshow.com"),
+                    path=c.get("path", "/"),
+                )
+            if cf_val and cf_val != self.last_cf_clearance:
+                self.last_cf_clearance = cf_val
+                self.cffi_failures = 0
+                self.cffi_cooldown_until = 0.0
+        except Exception:
+            pass
+
+    def _fetch_via_cffi(self, url: str, date_code: str) -> Tuple[str, List[Dict[str, object]]]:
+        if not HAS_CURL_CFFI or self.cffi_session is None:
+            return "error", []
+        if time.time() < self.cffi_cooldown_until:
+            return "cooldown", []
+
+        prof = self._current_profile()
+        candidates = [str(prof["cffi"]), "chrome124", "chrome120"]
+        for impersonate_target in candidates:
+            try:
+                r = self.cffi_session.get(
+                    url,
+                    impersonate=impersonate_target,
+                    timeout=10,
+                )
+                break
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "impersonate" in msg or "browser" in msg or "not supported" in msg:
+                    continue
+                log.warning("curl_cffi request failed for %s: %s", date_code, exc)
+                self._note_cffi_block()
+                return "error", []
+        else:
+            return "error", []
+
+        if r.status_code in (403, 429, 503):
+            log.warning("BookMyShow returned HTTP %s (Cloudflare) via cffi on %s", r.status_code, date_code)
+            self._note_cffi_block()
+            return "blocked", []
+        if r.status_code != 200:
+            log.warning("BookMyShow returned HTTP %s for %s", r.status_code, date_code)
+            return "error", []
+        if is_cloudflare_challenge(r.text):
+            log.warning("Cloudflare challenge HTML via cffi on %s", date_code)
+            self._note_cffi_block()
+            return "blocked", []
+
+        state = extract_initial_state(r.text)
+        if not state:
+            log.warning("Missing __INITIAL_STATE__ via cffi on %s", date_code)
+            self._note_cffi_block()
+            return "blocked", []
+
+        self._log_cache_header(dict(r.headers), "cffi")
+        self.cffi_failures = 0
+        return "ok", parse_shows_from_initial_state(state, date_code)
+
+    def _note_cffi_block(self) -> None:
+        self.cffi_failures += 1
+        # Pause cffi briefly when blocked so repeated 403s don't poison Playwright's IP score
+        if self.cffi_failures >= 2:
+            self.cffi_cooldown_until = time.time() + 180
+
+    def _fetch_via_playwright_once(self, url: str, date_code: str) -> Tuple[str, List[Dict[str, object]]]:
+        """Try loading url in persistent Playwright context, waiting gently if JS challenge runs."""
+        if not HAS_PLAYWRIGHT:
+            log.warning("Playwright not installed; cannot run browser check.")
+            return "error", []
+
+        self._ensure_context()
+        if self.context is None:
+            return "error", []
+
+        page = None
+        try:
+            page = self.context.new_page()
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=18000)
+            if resp is not None:
+                try:
+                    self._log_cache_header(resp.headers, "playwright")
+                except Exception:
+                    pass
+
+            # Poll briefly for __INITIAL_STATE__ so transient Cloudflare JS checks can resolve cleanly
+            deadline = time.time() + 4.8
+            page.wait_for_timeout(450)
+            while True:
+                if date_code not in page.url and "bookmyshow" in page.url:
+                    return "ok", []
+                title = (page.title() or "").lower()
+                if "attention required" in title:
+                    log.warning("Playwright hit hard Cloudflare 403 block on %s.", date_code)
+                    return "blocked", []
+
+                html = page.content()
+                if "window.__INITIAL_STATE__" in html:
+                    state = extract_initial_state(html)
+                    if state:
+                        self._sync_cookies_to_cffi()
+                        return "ok", parse_shows_from_initial_state(state, date_code)
+
+                if time.time() >= deadline:
+                    if "just a moment" in title or is_cloudflare_challenge(html):
+                        log.warning("Playwright Cloudflare JS challenge timed out on %s.", date_code)
+                        return "blocked", []
+                    break
+
+                page.wait_for_timeout(400)
+
+            # DOM text fallback only when not blocked by Cloudflare
             body_text = page.inner_text("body")
             low = body_text.lower()
+            shows: List[Dict[str, object]] = []
             if any(k in low for k in MOVIE_KEYWORDS) and LANGUAGE_KEYWORD in low:
                 is_pcx = any(k in low for k in SCREEN_KEYWORDS)
                 if not PCX_ONLY or is_pcx:
@@ -520,22 +675,67 @@ def fetch_via_playwright(url: str, date_code: str, browser=None) -> List[Dict[st
                             "screen": "PCX / Infinity Vision (Screen 6)" if is_pcx else "Prasads Screen",
                             "is_pcx": is_pcx,
                         })
+                return "ok", shows
+            return "blocked", []
+        except Exception as exc:
+            log.warning("Playwright execution error on %s: %s", date_code, exc)
+            if "closed" in str(exc).lower() or "crashed" in str(exc).lower():
+                self.close_browser_only()
+            return "error", []
         finally:
-            context.close()
-    except Exception as exc:
-        log.warning("Playwright execution error on %s: %s", date_code, exc)
-    finally:
-        if own_browser and browser:
+            if page is not None:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+
+    def fetch_shows(self, url: str, date_code: str) -> Tuple[str, List[Dict[str, object]]]:
+        """Fetch shows with cffi fast path, persistent Playwright session, and 1 clean retry."""
+        status, shows = self._fetch_via_cffi(url, date_code)
+        if status == "ok":
+            return "ok", shows
+
+        status, shows = self._fetch_via_playwright_once(url, date_code)
+        if status == "ok":
+            return "ok", shows
+
+        # Rotate cookies/fingerprint once immediately to prevent multi-minute Cloudflare blind gaps
+        if status == "blocked":
+            log.info("Rotating stealth browser session and retrying %s immediately...", date_code)
+            self._rotate_context()
+            status, shows = self._fetch_via_playwright_once(url, date_code)
+            return status, shows
+
+        return status, shows
+
+    def close_browser_only(self) -> None:
+        if self.context is not None:
             try:
-                browser.close()
+                self.context.close()
             except Exception:
                 pass
-        if own_browser and p_inst:
+            self.context = None
+        if self.browser is not None:
             try:
-                p_inst.stop()
+                self.browser.close()
             except Exception:
                 pass
-    return shows
+            self.browser = None
+        if self.pw_inst is not None:
+            try:
+                self.pw_inst.stop()
+            except Exception:
+                pass
+            self.pw_inst = None
+
+    def close(self) -> None:
+        self.close_browser_only()
+        if self.cffi_session is not None:
+            try:
+                self.cffi_session.close()
+            except Exception:
+                pass
+            self.cffi_session = None
 
 
 def filter_new_shows(
@@ -557,25 +757,11 @@ def filter_new_shows(
     return new_items
 
 
-def run_check_cycle(alerted_shows: Set[str]) -> bool:
+def run_check_cycle(alerted_shows: Set[str], fetcher: Optional[ShowFetcher] = None) -> bool:
     found_new = False
-    browser = None
-    p_instance = None
-
-    if HAS_PLAYWRIGHT:
-        try:
-            p_instance = sync_playwright().start()
-            browser = p_instance.chromium.launch(
-                headless=True,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                ],
-            )
-        except Exception as exc:
-            log.warning("Could not pre-launch Playwright browser: %s", exc)
+    own_fetcher = fetcher is None
+    if fetcher is None:
+        fetcher = ShowFetcher()
 
     try:
         for date_code, date_label in TARGET_DATES:
@@ -583,9 +769,10 @@ def run_check_cycle(alerted_shows: Set[str]) -> bool:
                 url = PRASADS_BASE_URL.format(date=date_code)
                 log.info("Checking Prasads for %s (%s)...", date_label, date_code)
 
-                status, shows = fetch_via_cffi(url, date_code)
-                if status == "blocked":
-                    shows = fetch_via_playwright(url, date_code, browser=browser)
+                status, shows = fetcher.fetch_shows(url, date_code)
+                if status != "ok":
+                    log.info("No shows parsed for %s (fetch status: %s).", date_label, status)
+                    continue
 
                 new_items = filter_new_shows(date_code, shows, alerted_shows)
                 if not new_items:
@@ -621,16 +808,8 @@ def run_check_cycle(alerted_shows: Set[str]) -> bool:
             except Exception as date_exc:
                 log.error("Unexpected error checking date %s (%s): %s", date_label, date_code, date_exc)
     finally:
-        if browser:
-            try:
-                browser.close()
-            except Exception:
-                pass
-        if p_instance:
-            try:
-                p_instance.stop()
-            except Exception:
-                pass
+        if own_fetcher:
+            fetcher.close()
 
     return found_new
 
@@ -658,34 +837,38 @@ def main() -> None:
         CHECK_INTERVAL_SECONDS,
     )
     alerted_shows = load_alerted_shows()
+    fetcher = ShowFetcher()
 
-    if args.once:
-        run_check_cycle(alerted_shows)
-        return
+    try:
+        if args.once:
+            run_check_cycle(alerted_shows, fetcher=fetcher)
+            return
 
-    start_time = time.time()
-    max_duration = args.loop_minutes * 60 if args.loop_minutes > 0 else 0
+        start_time = time.time()
+        max_duration = args.loop_minutes * 60 if args.loop_minutes > 0 else 0
 
-    while True:
-        if datetime.now() > datetime(2026, 12, 20, 23, 59, 59):
-            log.info("Target date window passed. Exiting.")
-            break
+        while True:
+            if datetime.now() > datetime(2026, 12, 20, 23, 59, 59):
+                log.info("Target date window passed. Exiting.")
+                break
 
-        if not has_internet_connection():
-            log.warning("Internet disconnected. Retrying in %ss...", OFFLINE_RETRY_SECONDS)
-            time.sleep(OFFLINE_RETRY_SECONDS)
-            continue
+            if not has_internet_connection():
+                log.warning("Internet disconnected. Retrying in %ss...", OFFLINE_RETRY_SECONDS)
+                time.sleep(OFFLINE_RETRY_SECONDS)
+                continue
 
-        try:
-            run_check_cycle(alerted_shows)
-        except Exception as exc:
-            log.error("Unexpected error in check cycle: %s", exc)
+            try:
+                run_check_cycle(alerted_shows, fetcher=fetcher)
+            except Exception as exc:
+                log.error("Unexpected error in check cycle: %s", exc)
 
-        if max_duration > 0 and (time.time() - start_time) >= max_duration:
-            log.info("Completed %s-minute monitoring window.", args.loop_minutes)
-            break
+            if max_duration > 0 and (time.time() - start_time) >= max_duration:
+                log.info("Completed %s-minute monitoring window.", args.loop_minutes)
+                break
 
-        time.sleep(CHECK_INTERVAL_SECONDS)
+            time.sleep(CHECK_INTERVAL_SECONDS)
+    finally:
+        fetcher.close()
 
 
 if __name__ == "__main__":
