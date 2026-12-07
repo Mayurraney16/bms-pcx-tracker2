@@ -11,6 +11,11 @@ on:
         required: false
         default: false
         type: boolean
+      single_run:
+        description: "Optional: run one check cycle and exit"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -33,17 +38,28 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Cache Playwright browsers
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-chromium
-
-      - name: Install dependencies
+      - name: Install Python deps & detect browser
+        id: pw
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          playwright install --with-deps chromium
+          echo "ver=$(python -c 'import importlib.metadata; print(importlib.metadata.version("playwright"))')" >> "$GITHUB_OUTPUT"
+          if command -v google-chrome >/dev/null 2>&1; then
+            echo "has_chrome=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_chrome=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Playwright browsers
+        if: steps.pw.outputs.has_chrome != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-pw-${{ steps.pw.outputs.ver }}
+
+      - name: Install Chromium if needed
+        if: steps.pw.outputs.has_chrome != 'true'
+        run: playwright install --with-deps chromium
 
       - name: Run ticket watcher
         env:
@@ -59,9 +75,11 @@ jobs:
         run: |
           if [ "${{ inputs.test_alert }}" = "true" ]; then
             python pcx_ticket_bot.py --test-alert
+          elif [ "${{ inputs.single_run }}" = "true" ]; then
+            python pcx_ticket_bot.py --once
           else
-            # Run 29-minute continuous loop to align seamlessly with 30-min external pings
-            python pcx_ticket_bot.py --loop-minutes 29
+            # Run 28-minute continuous loop to prevent queue drift before 30-min pings
+            python pcx_ticket_bot.py --loop-minutes 28
           fi
 
       - name: Save alerted shows state (prevent duplicate alerts)
