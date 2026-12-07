@@ -207,9 +207,17 @@ def format_show_time(raw_time: str) -> str:
     return raw.upper()
 
 
-def make_show_key(date_code: str, show_time: str, screen_label: str, is_main: bool = False) -> str:
+def make_show_key(
+    date_code: str,
+    show_time: str,
+    screen_label: str,
+    is_main: bool = False,
+    is_screen6: bool = False,
+) -> str:
     clean_time = format_show_time(show_time)
-    if is_main:
+    if is_screen6:
+        clean_screen = "SCREEN_6_PCX"
+    elif is_main:
         clean_screen = "MAIN_SCREEN"
     else:
         clean_screen = re.sub(r"\s+", " ", screen_label.strip().upper())
@@ -427,8 +435,8 @@ def parse_shows_from_initial_state(
 ) -> List[Dict[str, object]]:
     """
     Extract matching English shows for Avengers: Doomsday from BookMyShow's
-    venueShowtimesFunctionalApi payload. Returns a list of dicts:
-      {"time": "08:00 AM", "screen": "PCX SCREEN", "is_pcx": True}
+    venueShowtimesFunctionalApi payload, including real ScreenName, AvailStatus,
+    MinPrice, and EventUrl/EventCode for direct movie deep-links.
     """
     api = state.get("venueShowtimesFunctionalApi", {})
     queries = api.get("queries", {})
@@ -445,6 +453,13 @@ def parse_shows_from_initial_state(
         all_titles = [f"{ev.get('EventTitle')} (code={ev.get('EventCode')})" for ev in events]
         log.info("[DIAG %s] All events at PRHN: %s", date_code, all_titles)
 
+    avail_map = {
+        "2": "Available",
+        "3": "Available",
+        "1": "Fast Filling",
+        "0": "Sold Out / Locked",
+    }
+
     for ev in events:
         title = (ev.get("EventTitle") or "").lower()
         if not any(k in title for k in MOVIE_KEYWORDS):
@@ -455,6 +470,8 @@ def parse_shows_from_initial_state(
         for ch in ev.get("ChildEvents", []):
             name = (ch.get("EventName") or "").lower()
             lang = (ch.get("EventLanguage") or "").lower()
+            ev_code = str(ch.get("EventCode") or "").strip()
+            ev_url = str(ch.get("EventUrl") or "").strip()
             if dump_details:
                 ch_meta = {k: v for k, v in ch.items() if k != "ShowTimes" and not isinstance(v, (list, dict))}
                 log.info("[DIAG %s] ChildEvent (%d shows): %s", date_code, len(ch.get("ShowTimes", [])), json.dumps(ch_meta, ensure_ascii=False))
@@ -464,16 +481,39 @@ def parse_shows_from_initial_state(
                 if dump_details:
                     sh_meta = {k: v for k, v in sh.items() if not isinstance(v, (list, dict))}
                     log.info("[DIAG %s] Show[%d]: %s", date_code, idx, json.dumps(sh_meta, ensure_ascii=False))
-                raw_attr = (sh.get("Attributes") or sh.get("ScreenName") or "Standard").strip()
+                raw_attr = str(sh.get("Attributes") or "").strip()
+                screen_name = str(sh.get("ScreenName") or "").strip()
+                combined_screen = f"{screen_name} — {raw_attr}" if (screen_name and raw_attr and screen_name.lower() not in raw_attr.lower()) else (raw_attr or screen_name or "Standard")
+
                 attr_low = raw_attr.lower()
-                is_pcx = any(k in attr_low for k in SCREEN_KEYWORDS)
+                scr_low = screen_name.lower()
+                is_screen6 = (scr_low == "screen 6" or scr_low == "screen-6" or ("pcx screen" in attr_low and "barco" not in attr_low))
+                is_pcx = is_screen6 or any(k in attr_low for k in SCREEN_KEYWORDS) or any(k in scr_low for k in SCREEN_KEYWORDS)
                 if PCX_ONLY and not is_pcx:
                     continue
+
+                avail_code = str(sh.get("AvailStatus") if sh.get("AvailStatus") is not None else "").strip()
+                cat_range = str(sh.get("CategoryRange") or "").strip()
+                is_bookable = not (avail_code == "0" and cat_range == "")
+                avail_text = avail_map.get(avail_code, "Open")
+                min_price = str(sh.get("MinPrice") or "").split(".")[0].strip()
+
                 show_time = (sh.get("ShowTimeDisplay") or sh.get("ShowDateTime") or "Open").strip()
+                movie_url = ""
+                if ev_url and ev_code:
+                    movie_url = f"https://in.bookmyshow.com/movies/hyderabad/{ev_url}/buytickets/{ev_code}/{date_code}"
+
                 results.append({
                     "time": show_time,
-                    "screen": raw_attr,
+                    "screen": combined_screen,
+                    "raw_attr": raw_attr or screen_name or "Standard",
+                    "screen_name": screen_name or raw_attr or "Standard",
                     "is_pcx": is_pcx,
+                    "is_screen6": is_screen6,
+                    "is_bookable": is_bookable,
+                    "avail_label": avail_text,
+                    "min_price": min_price,
+                    "movie_url": movie_url,
                 })
     return results
 
@@ -563,15 +603,21 @@ class ShowFetcher:
         self.context_warmed = False
 
     def _warmup_context(self) -> None:
-        """Visit BookMyShow homepage once per context so session cookies and Referer exist."""
+        """Visit BookMyShow Hyderabad page once per context so city + Cloudflare cookies exist."""
         if self.context is None or self.context_warmed:
             return
         self.context_warmed = True
         page = None
         try:
             page = self.context.new_page()
-            page.goto("https://in.bookmyshow.com/", wait_until="domcontentloaded", timeout=12000)
-            page.wait_for_timeout(800)
+            page.goto("https://in.bookmyshow.com/explore/home/hyderabad", wait_until="domcontentloaded", timeout=12000)
+            deadline = time.time() + 3.0
+            page.wait_for_timeout(600)
+            while time.time() < deadline:
+                title = (page.title() or "").lower()
+                if "just a moment" not in title:
+                    break
+                page.wait_for_timeout(400)
         except Exception:
             pass
         finally:
@@ -798,17 +844,28 @@ class ShowFetcher:
 def filter_new_shows(
     date_code: str, shows: List[Dict[str, object]], alerted_shows: Set[str]
 ) -> List[Tuple[str, Dict[str, object]]]:
-    """Return only (key, show_dict) entries not previously alerted."""
+    """Return only bookable (key, show_dict) entries not previously alerted."""
     new_items: List[Tuple[str, Dict[str, object]]] = []
     for sh in shows:
+        if not bool(sh.get("is_bookable", True)):
+            continue
         time_str = str(sh["time"])
-        screen_str = str(sh["screen"])
+        screen_name = str(sh.get("screen_name") or sh["screen"])
+        raw_attr = str(sh.get("raw_attr") or sh["screen"])
+        is_screen6 = bool(sh.get("is_screen6", False))
         is_pcx = bool(sh.get("is_pcx", False))
 
-        norm_key = make_show_key(date_code, time_str, screen_str, is_main=is_pcx)
-        raw_key = f"{date_code}|{time_str.upper()}|{screen_str.upper()}"
+        norm_key = make_show_key(
+            date_code, time_str, screen_name, is_main=False, is_screen6=is_screen6
+        )
+        raw_attr_key = f"{date_code}|{time_str.upper()}|{raw_attr.upper()}"
+        raw_scr_key = f"{date_code}|{time_str.upper()}|{screen_name.upper()}"
+        legacy_main_key = f"{date_code}|{format_show_time(time_str)}|MAIN_SCREEN"
 
-        if norm_key in alerted_shows or raw_key in alerted_shows:
+        if norm_key in alerted_shows or raw_attr_key in alerted_shows or raw_scr_key in alerted_shows:
+            continue
+        # Only let legacy MAIN_SCREEN mute non-Screen-6 shows so a future Screen 6 show is never hidden
+        if not is_screen6 and is_pcx and legacy_main_key in alerted_shows:
             continue
         new_items.append((norm_key, sh))
     return new_items
@@ -835,31 +892,61 @@ def run_check_cycle(alerted_shows: Set[str], fetcher: Optional[ShowFetcher] = No
 
                 new_items = filter_new_shows(date_code, shows, alerted_shows)
                 if not new_items:
-                    log.info("No new shows for %s (total visible: %d).", date_label, len(shows))
+                    locked_cnt = sum(1 for s in shows if not bool(s.get("is_bookable", True)))
+                    log.info(
+                        "No new bookable shows for %s (total visible: %d, sold-out/locked: %d).",
+                        date_label,
+                        len(shows),
+                        locked_cnt,
+                    )
                     continue
 
                 found_new = True
-                has_pcx = any(bool(sh["is_pcx"]) for _, sh in new_items)
-                header = "🚨 [PCX / INFINITY VISION (MAIN SCREEN) OPEN!] 🚨" if has_pcx else "🎟️ NEW PRASADS SHOWS OPEN!"
+                has_screen6 = any(bool(sh.get("is_screen6")) for _, sh in new_items)
+                has_pcx = any(bool(sh.get("is_pcx")) for _, sh in new_items)
+                if has_screen6:
+                    header = "🚨🔥 [TRUE PCX SCREEN 6 OPEN FOR BOOKING!] 🔥🚨"
+                elif has_pcx:
+                    header = "🎥 [PRASADS INFINITY / HDR SCREEN OPEN!] 🎥"
+                else:
+                    header = "🎟️ NEW PRASADS SHOWS OPEN!"
+
                 lines = []
+                movie_urls: List[str] = []
                 for _, sh in new_items:
                     display_time = format_show_time(str(sh["time"]))
-                    tag = "[PCX / INFINITY VISION (SCREEN 6)]" if sh["is_pcx"] else f"[{sh['screen']}]"
+                    avail_lbl = str(sh.get("avail_label") or "Open")
+                    price_str = f" ₹{sh['min_price']}" if sh.get("min_price") else ""
+                    if sh.get("is_screen6"):
+                        tag = f"[SCREEN 6 — PCX MAIN] ({avail_lbl}{price_str})"
+                    else:
+                        tag = f"[{sh['screen']}] ({avail_lbl}{price_str})"
                     lines.append(f"  • {display_time} {tag}")
+                    m_url = str(sh.get("movie_url") or "")
+                    if m_url and m_url not in movie_urls:
+                        movie_urls.append(m_url)
+
+                extra_links = ""
+                if movie_urls:
+                    extra_links = "\n\n🎬 Direct Movie Booking Link:\n" + "\n".join(movie_urls)
 
                 msg = (
                     f"{header}\n\n"
                     f"🎬 Movie: Avengers: Doomsday (English)\n"
                     f"📍 Venue: Prasads Multiplex, Hyderabad\n"
                     f"📅 Date: {date_label}\n"
-                    f"⏰ New Shows:\n" + "\n".join(lines) + f"\n\n🔗 Book now:\n{url}"
+                    f"⏰ Bookable Shows:\n" + "\n".join(lines) + f"\n\n🔗 Book at Prasads:\n{url}"
+                    + extra_links
+                    + "\n\n💡 Tip: Long-press link -> Open in Chrome or BookMyShow App (Telegram browser may get blocked)."
                 )
-                log.info("NEW SHOWS DETECTED for %s (%d new)! Sending alert...", date_label, len(new_items))
+                log.info("NEW BOOKABLE SHOWS DETECTED for %s (%d new)! Sending alert...", date_label, len(new_items))
                 if send_alert(msg, click_url=url):
                     for key, sh in new_items:
                         alerted_shows.add(key)
-                        raw_k = f"{date_code}|{str(sh['time']).upper()}|{str(sh['screen']).upper()}"
-                        alerted_shows.add(raw_k)
+                        raw_attr = str(sh.get("raw_attr") or sh["screen"])
+                        scr_name = str(sh.get("screen_name") or sh["screen"])
+                        alerted_shows.add(f"{date_code}|{str(sh['time']).upper()}|{raw_attr.upper()}")
+                        alerted_shows.add(f"{date_code}|{str(sh['time']).upper()}|{scr_name.upper()}")
                     save_alerted_shows(alerted_shows)
                     git_commit_and_push_state()
                 else:
