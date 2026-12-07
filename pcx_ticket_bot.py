@@ -417,7 +417,9 @@ def extract_initial_state(html_text: str) -> Optional[dict]:
     return None
 
 
-def parse_shows_from_initial_state(state: dict, date_code: str) -> List[Dict[str, object]]:
+def parse_shows_from_initial_state(
+    state: dict, date_code: str, dump_details: bool = False
+) -> List[Dict[str, object]]:
     """
     Extract matching English shows for Avengers: Doomsday from BookMyShow's
     venueShowtimesFunctionalApi payload. Returns a list of dicts:
@@ -434,16 +436,29 @@ def parse_shows_from_initial_state(state: dict, date_code: str) -> List[Dict[str
     events = q_data.get("showDetailsTransformed", {}).get("Event", [])
     results: List[Dict[str, object]] = []
 
+    if dump_details:
+        all_titles = [f"{ev.get('EventTitle')} (code={ev.get('EventCode')})" for ev in events]
+        log.info("[DIAG %s] All events at PRHN: %s", date_code, all_titles)
+
     for ev in events:
         title = (ev.get("EventTitle") or "").lower()
         if not any(k in title for k in MOVIE_KEYWORDS):
             continue
+        if dump_details:
+            ev_meta = {k: v for k, v in ev.items() if k != "ChildEvents" and not isinstance(v, (list, dict))}
+            log.info("[DIAG %s] Matching Event meta: %s", date_code, json.dumps(ev_meta, ensure_ascii=False))
         for ch in ev.get("ChildEvents", []):
             name = (ch.get("EventName") or "").lower()
             lang = (ch.get("EventLanguage") or "").lower()
+            if dump_details:
+                ch_meta = {k: v for k, v in ch.items() if k != "ShowTimes" and not isinstance(v, (list, dict))}
+                log.info("[DIAG %s] ChildEvent (%d shows): %s", date_code, len(ch.get("ShowTimes", [])), json.dumps(ch_meta, ensure_ascii=False))
             if LANGUAGE_KEYWORD and (LANGUAGE_KEYWORD not in name and LANGUAGE_KEYWORD not in lang):
                 continue
-            for sh in ch.get("ShowTimes", []):
+            for idx, sh in enumerate(ch.get("ShowTimes", [])):
+                if dump_details:
+                    sh_meta = {k: v for k, v in sh.items() if not isinstance(v, (list, dict))}
+                    log.info("[DIAG %s] Show[%d]: %s", date_code, idx, json.dumps(sh_meta, ensure_ascii=False))
                 raw_attr = (sh.get("Attributes") or sh.get("ScreenName") or "Standard").strip()
                 attr_low = raw_attr.lower()
                 is_pcx = any(k in attr_low for k in SCREEN_KEYWORDS)
@@ -466,13 +481,14 @@ def is_cloudflare_challenge(text: str) -> bool:
 class ShowFetcher:
     """Persistent curl_cffi + Playwright Chromium fetcher that preserves Cloudflare cookies."""
 
-    def __init__(self) -> None:
+    def __init__(self, dump_details: bool = False) -> None:
         self.profile_idx = 0
         self.cffi_session = cffi_requests.Session() if HAS_CURL_CFFI else None
         self.cffi_failures = 0
         self.cffi_cooldown_until = 0.0
-        self.last_cf_clearance = ""
         self.logged_cache_header = False
+        self.dump_details = dump_details
+        self.dumped_dates: Set[str] = set()
 
         self.pw_inst = None
         self.browser = None
@@ -501,17 +517,26 @@ class ShowFetcher:
     def _ensure_browser(self) -> None:
         if not HAS_PLAYWRIGHT or self.browser is not None:
             return
+        launch_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+        ]
         try:
             self.pw_inst = sync_playwright().start()
-            self.browser = self.pw_inst.chromium.launch(
-                headless=HEADLESS,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                ],
-            )
+            # Prefer pre-installed Chrome when available (faster CI setup + real Chrome binary)
+            for launch_opts in (
+                {"channel": "chrome", "headless": HEADLESS, "args": launch_args},
+                {"headless": HEADLESS, "args": launch_args},
+            ):
+                try:
+                    self.browser = self.pw_inst.chromium.launch(**launch_opts)
+                    log.info("Launched Playwright browser (%s).", launch_opts.get("channel", "bundled-chromium"))
+                    return
+                except Exception:
+                    continue
+            raise RuntimeError("No Chrome or Chromium browser binary available.")
         except Exception as exc:
             log.warning("Could not start Playwright browser: %s", exc)
             self.browser = None
@@ -541,25 +566,25 @@ class ShowFetcher:
         self._ensure_context()
 
     def _sync_cookies_to_cffi(self) -> None:
-        """Share newly earned Cloudflare clearance cookies with curl_cffi."""
+        """Share Cloudflare clearance cookies earned by Playwright with curl_cffi."""
         if self.cffi_session is None or self.context is None:
             return
         try:
-            cookies = self.context.cookies("https://in.bookmyshow.com")
-            cf_val = next((c["value"] for c in cookies if c["name"] == "cf_clearance"), "")
-            for c in cookies:
+            for c in self.context.cookies("https://in.bookmyshow.com"):
                 self.cffi_session.cookies.set(
                     c["name"],
                     c["value"],
                     domain=c.get("domain", ".bookmyshow.com"),
                     path=c.get("path", "/"),
                 )
-            if cf_val and cf_val != self.last_cf_clearance:
-                self.last_cf_clearance = cf_val
-                self.cffi_failures = 0
-                self.cffi_cooldown_until = 0.0
         except Exception:
             pass
+
+    def _should_dump(self, date_code: str) -> bool:
+        if self.dump_details and date_code not in self.dumped_dates:
+            self.dumped_dates.add(date_code)
+            return True
+        return False
 
     def _fetch_via_cffi(self, url: str, date_code: str) -> Tuple[str, List[Dict[str, object]]]:
         if not HAS_CURL_CFFI or self.cffi_session is None:
@@ -607,13 +632,13 @@ class ShowFetcher:
 
         self._log_cache_header(dict(r.headers), "cffi")
         self.cffi_failures = 0
-        return "ok", parse_shows_from_initial_state(state, date_code)
+        return "ok", parse_shows_from_initial_state(state, date_code, dump_details=self._should_dump(date_code))
 
     def _note_cffi_block(self) -> None:
         self.cffi_failures += 1
-        # Pause cffi briefly when blocked so repeated 403s don't poison Playwright's IP score
+        # Put cffi on 15-min cooldown once blocked so repeated 403s stop hurting Playwright's IP score
         if self.cffi_failures >= 2:
-            self.cffi_cooldown_until = time.time() + 180
+            self.cffi_cooldown_until = time.time() + 900
 
     def _fetch_via_playwright_once(self, url: str, date_code: str) -> Tuple[str, List[Dict[str, object]]]:
         """Try loading url in persistent Playwright context, waiting gently if JS challenge runs."""
@@ -651,7 +676,9 @@ class ShowFetcher:
                     state = extract_initial_state(html)
                     if state:
                         self._sync_cookies_to_cffi()
-                        return "ok", parse_shows_from_initial_state(state, date_code)
+                        return "ok", parse_shows_from_initial_state(
+                            state, date_code, dump_details=self._should_dump(date_code)
+                        )
 
                 if time.time() >= deadline:
                     if "just a moment" in title or is_cloudflare_challenge(html):
@@ -699,8 +726,9 @@ class ShowFetcher:
         if status == "ok":
             return "ok", shows
 
-        # Rotate cookies/fingerprint once immediately to prevent multi-minute Cloudflare blind gaps
+        # Brief pause before rotating & retrying once to let Cloudflare burst rate limits settle
         if status == "blocked":
+            time.sleep(1.0)
             log.info("Rotating stealth browser session and retrying %s immediately...", date_code)
             self._rotate_context()
             status, shows = self._fetch_via_playwright_once(url, date_code)
@@ -764,7 +792,9 @@ def run_check_cycle(alerted_shows: Set[str], fetcher: Optional[ShowFetcher] = No
         fetcher = ShowFetcher()
 
     try:
-        for date_code, date_label in TARGET_DATES:
+        for idx, (date_code, date_label) in enumerate(TARGET_DATES):
+            if idx > 0:
+                time.sleep(0.35)
             try:
                 url = PRASADS_BASE_URL.format(date=date_code)
                 log.info("Checking Prasads for %s (%s)...", date_label, date_code)
@@ -837,7 +867,7 @@ def main() -> None:
         CHECK_INTERVAL_SECONDS,
     )
     alerted_shows = load_alerted_shows()
-    fetcher = ShowFetcher()
+    fetcher = ShowFetcher(dump_details=args.once)
 
     try:
         if args.once:
