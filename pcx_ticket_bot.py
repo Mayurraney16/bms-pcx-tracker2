@@ -367,21 +367,9 @@ def send_alert(message: str, click_url: str = "") -> bool:
 # ==============================================================================
 
 STEALTH_PROFILES = [
-    {
-        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-        "viewport": {"width": 1920, "height": 1080},
-        "cffi": "chrome136",
-    },
-    {
-        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "viewport": {"width": 1440, "height": 900},
-        "cffi": "chrome131",
-    },
-    {
-        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "viewport": {"width": 1536, "height": 864},
-        "cffi": "chrome124",
-    },
+    {"viewport": {"width": 1920, "height": 1080}},
+    {"viewport": {"width": 1440, "height": 900}},
+    {"viewport": {"width": 1366, "height": 768}},
 ]
 
 STEALTH_INIT_SCRIPT = """
@@ -391,6 +379,23 @@ if (!window.chrome) {
     window.chrome = {runtime: {}};
 }
 """
+
+
+def build_consistent_user_agent(browser_version: str) -> str:
+    """Match Chrome major version and host OS so User-Agent matches Sec-Ch-Ua and TLS."""
+    major = (browser_version or "136").split(".")[0].strip()
+    if not major.isdigit():
+        major = "136"
+    if sys.platform.startswith("win"):
+        platform_token = "Windows NT 10.0; Win64; x64"
+    elif sys.platform == "darwin":
+        platform_token = "Macintosh; Intel Mac OS X 10_15_7"
+    else:
+        platform_token = "X11; Linux x86_64"
+    return (
+        f"Mozilla/5.0 ({platform_token}) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    )
 
 
 def extract_initial_state(html_text: str) -> Optional[dict]:
@@ -483,10 +488,11 @@ class ShowFetcher:
 
     def __init__(self, dump_details: bool = False) -> None:
         self.profile_idx = 0
-        self.cffi_session = cffi_requests.Session() if HAS_CURL_CFFI else None
+        self.cffi_session = None
         self.cffi_failures = 0
-        self.cffi_cooldown_until = 0.0
+        self.cffi_cooldown_until = float("inf")
         self.logged_cache_header = False
+        self.context_warmed = False
         self.dump_details = dump_details
         self.dumped_dates: Set[str] = set()
 
@@ -546,13 +552,34 @@ class ShowFetcher:
         if self.browser is None or self.context is not None:
             return
         prof = self._current_profile()
+        ua = build_consistent_user_agent(self.browser.version)
         self.context = self.browser.new_context(
-            user_agent=str(prof["ua"]),
+            user_agent=ua,
             viewport=prof["viewport"],
             locale="en-IN",
             timezone_id="Asia/Kolkata",
         )
         self.context.add_init_script(STEALTH_INIT_SCRIPT)
+        self.context_warmed = False
+
+    def _warmup_context(self) -> None:
+        """Visit BookMyShow homepage once per context so session cookies and Referer exist."""
+        if self.context is None or self.context_warmed:
+            return
+        self.context_warmed = True
+        page = None
+        try:
+            page = self.context.new_page()
+            page.goto("https://in.bookmyshow.com/", wait_until="domcontentloaded", timeout=12000)
+            page.wait_for_timeout(800)
+        except Exception:
+            pass
+        finally:
+            if page is not None:
+                try:
+                    page.close()
+                except Exception:
+                    pass
 
     def _rotate_context(self) -> None:
         """Discard blocked browser cookies/fingerprint and rotate to next stealth profile."""
@@ -649,11 +676,17 @@ class ShowFetcher:
         self._ensure_context()
         if self.context is None:
             return "error", []
+        self._warmup_context()
 
         page = None
         try:
             page = self.context.new_page()
-            resp = page.goto(url, wait_until="domcontentloaded", timeout=18000)
+            resp = page.goto(
+                url,
+                referer="https://in.bookmyshow.com/",
+                wait_until="domcontentloaded",
+                timeout=18000,
+            )
             if resp is not None:
                 try:
                     self._log_cache_header(resp.headers, "playwright")
@@ -717,18 +750,14 @@ class ShowFetcher:
                     pass
 
     def fetch_shows(self, url: str, date_code: str) -> Tuple[str, List[Dict[str, object]]]:
-        """Fetch shows with cffi fast path, persistent Playwright session, and 1 clean retry."""
-        status, shows = self._fetch_via_cffi(url, date_code)
-        if status == "ok":
-            return "ok", shows
-
+        """Fetch shows via persistent stealth browser context, rotating once if blocked."""
         status, shows = self._fetch_via_playwright_once(url, date_code)
         if status == "ok":
             return "ok", shows
 
         # Brief pause before rotating & retrying once to let Cloudflare burst rate limits settle
         if status == "blocked":
-            time.sleep(1.0)
+            time.sleep(1.2)
             log.info("Rotating stealth browser session and retrying %s immediately...", date_code)
             self._rotate_context()
             status, shows = self._fetch_via_playwright_once(url, date_code)
