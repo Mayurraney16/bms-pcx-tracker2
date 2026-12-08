@@ -28,6 +28,11 @@ jobs:
   check-tickets:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2, 3]
+    if: matrix.worker == 1 || (inputs.test_alert != true && inputs.single_run != true)
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -76,22 +81,12 @@ jobs:
           if [ "${{ inputs.test_alert }}" = "true" ]; then
             python pcx_ticket_bot.py --test-alert
           elif [ "${{ inputs.single_run }}" = "true" ]; then
-            python pcx_ticket_bot.py --once
+            python pcx_ticket_bot.py --once --worker-id "${{ matrix.worker }}" --worker-count 1
           else
-            # Run 28-minute continuous loop to prevent queue drift before 30-min pings
-            python pcx_ticket_bot.py --loop-minutes 28
+            # 27-min loop across 3 staggered workers prevents 28-min AWS IP blackouts and 30-min queue drift
+            python pcx_ticket_bot.py --loop-minutes 27 --worker-id "${{ matrix.worker }}" --worker-count 3
           fi
 
       - name: Save alerted shows state (prevent duplicate alerts)
         if: always() && inputs.test_alert != true
-        run: |
-          if [ -f alerted_shows.json ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add alerted_shows.json
-            if ! git diff --cached --quiet; then
-              git commit -m "chore: record alerted shows"
-              git pull --rebase origin main || true
-              git push origin main
-            fi
-          fi
+        run: python pcx_ticket_bot.py --sync-state
