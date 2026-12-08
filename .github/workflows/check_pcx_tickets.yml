@@ -2,7 +2,7 @@ name: Check Prasads PCX Tickets
 
 on:
   schedule:
-    # Trigger cloud runners periodically
+    # Trigger cloud runners periodically as backup to cron-job.org
     - cron: "0 * * * *"
   workflow_dispatch:
     inputs:
@@ -16,100 +16,63 @@ on:
         required: false
         default: false
         type: boolean
-      probe:
-        description: "Diagnostic: probe browser engines across 3 IPs"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: write
 
-concurrency:
-  group: ${{ inputs.probe && github.run_id || 'pcx-ticket-check' }}
-  cancel-in-progress: false
-
 jobs:
-  probe:
-    if: inputs.probe == true
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: [1, 2, 3]
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install Playwright Chromium & Firefox
-        run: |
-          pip install -q playwright
-          playwright install firefox
-      - name: Probe 4 browser modes live against BMS
-        run: |
-          xvfb-run -a --server-args="-screen 0 1920x1080x24" python - <<'EOF'
-          import time
-          from playwright.sync_api import sync_playwright
-
-          url = "https://in.bookmyshow.com/cinemas/hyderabad/prasads-multiplex-hyderabad/buytickets/PRHN/20261217"
-
-          def test_mode(name, fn):
-              try:
-                  with sync_playwright() as p:
-                      t0 = time.time()
-                      b, ctx = fn(p)
-                      pg = ctx.new_page()
-                      r = pg.goto(url, wait_until="domcontentloaded", timeout=15000)
-                      pg.wait_for_timeout(1200)
-                      st = r.status if r else None
-                      title = (pg.title() or "").strip()
-                      has_state = "window.__INITIAL_STATE__" in (pg.content() or "")
-                      ua = pg.evaluate("navigator.userAgent")
-                      ctx.close()
-                      b.close()
-                      print(f"MODE={name} | http={st} | state={has_state} | sec={time.time()-t0:.1f} | title={title[:60]} | ua={ua[:90]}")
-              except Exception as e:
-                  print(f"MODE={name} | ERR={e}")
-
-          test_mode("chrome-headless-direct", lambda p: (
-              b := p.chromium.launch(channel="chrome", headless=True, args=["--disable-blink-features=AutomationControlled", "--no-sandbox"]),
-              b.new_context(locale="en-IN", timezone_id="Asia/Kolkata")
-          ))
-          test_mode("chrome-headed-xvfb", lambda p: (
-              b := p.chromium.launch(channel="chrome", headless=False, args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--window-size=1920,1080"]),
-              b.new_context(viewport={"width": 1920, "height": 1080}, locale="en-IN", timezone_id="Asia/Kolkata")
-          ))
-          test_mode("firefox-headless", lambda p: (
-              b := p.firefox.launch(headless=True),
-              b.new_context(viewport={"width": 1920, "height": 1080}, locale="en-IN", timezone_id="Asia/Kolkata")
-          ))
-          test_mode("firefox-headed-xvfb", lambda p: (
-              b := p.firefox.launch(headless=False),
-              b.new_context(viewport={"width": 1920, "height": 1080}, locale="en-IN", timezone_id="Asia/Kolkata")
-          ))
-          EOF
-
   plan:
-    if: inputs.probe != true
     runs-on: ubuntu-latest
     outputs:
-      workers: ${{ steps.set-workers.outputs.workers }}
-      count: ${{ steps.set-workers.outputs.count }}
+      workers: ${{ steps.set-plan.outputs.workers }}
+      count: ${{ steps.set-plan.outputs.count }}
+      conc_group: ${{ steps.set-plan.outputs.conc_group }}
+      until_epoch: ${{ steps.set-plan.outputs.until_epoch }}
     steps:
-      - id: set-workers
+      - id: set-plan
         run: |
-          if [ "${{ inputs.test_alert }}" = "true" ] || [ "${{ inputs.single_run }}" = "true" ]; then
-            echo 'workers=[1]' >> "$GITHUB_OUTPUT"
-            echo 'count=1' >> "$GITHUB_OUTPUT"
-          else
-            echo 'workers=[1,2,3]' >> "$GITHUB_OUTPUT"
-            echo 'count=3' >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY'
+          import os
+          from datetime import datetime, timedelta, timezone
+
+          test_alert = "${{ inputs.test_alert }}" == "true"
+          single_run = "${{ inputs.single_run }}" == "true"
+          run_id = os.environ["GITHUB_RUN_ID"]
+
+          if test_alert or single_run:
+              workers, count = "[1]", "1"
+              conc_group = f"pcx-single-{run_id}"
+              until_epoch = "0"
+          else:
+              workers, count = "[1,2,3,4,5]", "5"
+              now = datetime.now(timezone.utc)
+              base = now.replace(second=0, microsecond=0)
+              m = now.minute
+              if 15 <= m < 45:
+                  conc_group = "pcx-ticket-check-odd"
+                  target = base.replace(minute=0) + timedelta(hours=1, minutes=2)
+              else:
+                  conc_group = "pcx-ticket-check-even"
+                  if m >= 45:
+                      target = base.replace(minute=0) + timedelta(hours=1, minutes=32)
+                  else:
+                      target = base.replace(minute=32)
+              until_epoch = str(int(target.timestamp()))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"workers={workers}\n")
+              fh.write(f"count={count}\n")
+              fh.write(f"conc_group={conc_group}\n")
+              fh.write(f"until_epoch={until_epoch}\n")
+          PY
 
   check-tickets:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 50
+    concurrency:
+      group: ${{ needs.plan.outputs.conc_group }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -124,28 +87,23 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install Python deps & detect browser
+      - name: Install Python deps & detect Playwright version
         id: pw
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           echo "ver=$(python -c 'import importlib.metadata; print(importlib.metadata.version("playwright"))')" >> "$GITHUB_OUTPUT"
-          if command -v google-chrome >/dev/null 2>&1; then
-            echo "has_chrome=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_chrome=false" >> "$GITHUB_OUTPUT"
-          fi
 
-      - name: Cache Playwright browsers
-        if: steps.pw.outputs.has_chrome != 'true'
+      - name: Cache Playwright Firefox browser
+        id: ff_cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-pw-${{ steps.pw.outputs.ver }}
+          key: ${{ runner.os }}-ff-${{ steps.pw.outputs.ver }}
 
-      - name: Install Chromium if needed
-        if: steps.pw.outputs.has_chrome != 'true'
-        run: playwright install --with-deps chromium
+      - name: Install Firefox browser if cache miss
+        if: steps.ff_cache.outputs.cache-hit != 'true'
+        run: playwright install firefox
 
       - name: Run ticket watcher
         env:
@@ -164,8 +122,8 @@ jobs:
           elif [ "${{ inputs.single_run }}" = "true" ]; then
             python pcx_ticket_bot.py --once --worker-id "${{ matrix.worker }}" --worker-count "${{ needs.plan.outputs.count }}"
           else
-            # 27-min loop across 3 staggered workers prevents 28-min AWS IP blackouts and 30-min queue drift
-            python pcx_ticket_bot.py --loop-minutes 27 --worker-id "${{ matrix.worker }}" --worker-count "${{ needs.plan.outputs.count }}"
+            # 5 parallel Firefox+Chrome workers overlapping 1 min across alternating slots -> 0s handoff gap
+            python pcx_ticket_bot.py --loop-minutes 38 --until-epoch "${{ needs.plan.outputs.until_epoch }}" --worker-id "${{ matrix.worker }}" --worker-count "${{ needs.plan.outputs.count }}"
           fi
 
       - name: Save alerted shows state (prevent duplicate alerts)
