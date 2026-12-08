@@ -22,8 +22,10 @@ import json
 import logging
 import os
 import re
+import signal
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -118,11 +120,11 @@ DEFAULT_DATES = [
     ("20261217", "Thu, 17 Dec 2026"),
 ]
 
-# Priority VIP target slots for Screen 6 PCX (minutes since midnight, ±10-15 min tolerance)
+# Priority VIP target slots for Screen 6 PCX (broad nearby evening & late-night windows for Dune release shifts)
 VIP_TARGET_WINDOWS: Dict[str, List[Tuple[int, int]]] = {
-    "20261218": [(23 * 60 + 20, 23 * 60 + 50)],
-    "20261219": [(17 * 60 + 5, 17 * 60 + 30), (23 * 60 + 20, 23 * 60 + 50)],
-    "20261220": [(17 * 60 + 5, 17 * 60 + 30)],
+    "20261218": [(21 * 60 + 45, 23 * 60 + 59)],                              # ~9:45 PM - 11:59 PM (near 11:35 PM)
+    "20261219": [(15 * 60 + 45, 19 * 60 + 15), (21 * 60 + 45, 23 * 60 + 59)],# ~3:45 PM - 7:15 PM & 9:45 PM - 11:59 PM
+    "20261220": [(15 * 60 + 45, 19 * 60 + 15)],                              # ~3:45 PM - 7:15 PM (near 5:15 PM)
 }
 
 
@@ -235,8 +237,49 @@ def parse_minutes_of_day(raw_time: str) -> Optional[int]:
     return hh * 60 + mm
 
 
+def _kill_own_browser_subtree(root_pid: int) -> List[int]:
+    """On POSIX, bottom-up SIGKILL descendant processes of root_pid to break frozen Playwright IPC."""
+    if os.name != "posix":
+        return []
+    children_map: Dict[int, List[int]] = {}
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == root_pid:
+                continue
+            try:
+                stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_txt.rfind(")")
+                if rparen == -1:
+                    continue
+                ppid = int(stat_txt[rparen + 2 :].split()[1])
+                children_map.setdefault(ppid, []).append(pid)
+            except Exception:
+                continue
+    except Exception:
+        return []
+
+    descendants: List[int] = []
+    stack = list(children_map.get(root_pid, []))
+    while stack:
+        cur = stack.pop()
+        descendants.append(cur)
+        stack.extend(children_map.get(cur, []))
+
+    killed: List[int] = []
+    for pid in reversed(descendants):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except Exception:
+            pass
+    return killed
+
+
 def is_vip_target_show(date_code: str, show_time: str, is_screen6: bool) -> bool:
-    """Return True for priority Screen 6 PCX slots (Dec 18 11:35 PM, Dec 19 5:15/11:35 PM, Dec 20 5:15 PM)."""
+    """Return True for priority Screen 6 PCX slots and nearby shifted times."""
     if not is_screen6:
         return False
     windows = VIP_TARGET_WINDOWS.get(date_code)
@@ -882,46 +925,64 @@ class ShowFetcher:
                     pass
 
     def fetch_shows(self, url: str, date_code: str) -> Tuple[str, List[Dict[str, object]]]:
-        """Fetch shows via persistent stealth browser context, preserving proven healthy sessions."""
-        was_healthy = self.context_healthy
-        status, shows = self._fetch_via_playwright_once(url, date_code)
-        if status == "ok":
-            return "ok", shows
+        """Fetch shows via persistent stealth browser context, guarded by a 40s IPC-hang watchdog."""
+        hung_flag = False
 
-        if status == "blocked":
-            if was_healthy:
-                time.sleep(1.0)
-                log.info("Transient block on healthy session; retrying %s once before rotating...", date_code)
-                status, shows = self._fetch_via_playwright_once(url, date_code)
-                if status == "ok":
-                    return "ok", shows
-            time.sleep(1.5)
-            log.info("Rotating stealth browser session and retrying %s...", date_code)
-            self._rotate_context()
+        def _watchdog() -> None:
+            nonlocal hung_flag
+            hung_flag = True
+            log.error("Playwright fetch hung >40s on %s; killing browser driver subtree to recover.", date_code)
+            _kill_own_browser_subtree(os.getpid())
+
+        timer = threading.Timer(40.0, _watchdog)
+        timer.daemon = True
+        timer.start()
+        try:
+            was_healthy = self.context_healthy
             status, shows = self._fetch_via_playwright_once(url, date_code)
-            return status, shows
+            if status == "ok":
+                return "ok", shows
 
-        return status, shows
+            if status == "blocked" and not hung_flag:
+                if was_healthy:
+                    time.sleep(1.0)
+                    log.info("Transient block on healthy session; retrying %s once before rotating...", date_code)
+                    status, shows = self._fetch_via_playwright_once(url, date_code)
+                    if status == "ok":
+                        return "ok", shows
+                time.sleep(1.5)
+                log.info("Rotating stealth browser session and retrying %s...", date_code)
+                self._rotate_context()
+                status, shows = self._fetch_via_playwright_once(url, date_code)
+                return status, shows
+
+            return status, shows
+        finally:
+            timer.cancel()
+            if hung_flag:
+                self.close_browser_only()
 
     def close_browser_only(self) -> None:
-        if self.context is not None:
+        ctx, br, pw = self.context, self.browser, self.pw_inst
+        self.context = None
+        self.browser = None
+        self.pw_inst = None
+        self.context_healthy = False
+        if ctx is not None:
             try:
-                self.context.close()
+                ctx.close()
             except Exception:
                 pass
-            self.context = None
-        if self.browser is not None:
+        if br is not None:
             try:
-                self.browser.close()
+                br.close()
             except Exception:
                 pass
-            self.browser = None
-        if self.pw_inst is not None:
+        if pw is not None:
             try:
-                self.pw_inst.stop()
+                pw.stop()
             except Exception:
                 pass
-            self.pw_inst = None
 
     def close(self) -> None:
         self.close_browser_only()
@@ -1157,6 +1218,7 @@ def main() -> None:
 
         total_ok = 0
         consecutive_blocked_cycles = 0
+        cycles_since_recycle = 0
 
         while True:
             if datetime.now() > datetime(2026, 12, 20, 23, 59, 59):
@@ -1176,6 +1238,12 @@ def main() -> None:
                 run_check_cycle(alerted_shows, fetcher=fetcher, alert_stagger_seconds=alert_stagger)
             except Exception as exc:
                 log.error("Unexpected error in check cycle: %s", exc)
+
+            cycles_since_recycle += 1
+            if cycles_since_recycle >= 25:
+                log.info("Recycling browser after %d cycles to prevent Playwright IPC freeze.", cycles_since_recycle)
+                fetcher.close_browser_only()
+                cycles_since_recycle = 0
 
             total_ok += fetcher.last_cycle_ok
             if fetcher.last_cycle_ok == 0 and fetcher.last_cycle_blocked > 0:
