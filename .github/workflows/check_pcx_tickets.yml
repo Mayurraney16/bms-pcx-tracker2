@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     concurrency:
-      group: ${{ needs.plan.outputs.conc_group }}
+      group: ${{ needs.plan.outputs.conc_group }}-w${{ matrix.worker }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
