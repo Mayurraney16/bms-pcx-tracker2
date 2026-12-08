@@ -25,14 +25,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      workers: ${{ steps.set-workers.outputs.workers }}
+      count: ${{ steps.set-workers.outputs.count }}
+    steps:
+      - id: set-workers
+        run: |
+          if [ "${{ inputs.test_alert }}" = "true" ] || [ "${{ inputs.single_run }}" = "true" ]; then
+            echo 'workers=[1]' >> "$GITHUB_OUTPUT"
+            echo 'count=1' >> "$GITHUB_OUTPUT"
+          else
+            echo 'workers=[1,2,3]' >> "$GITHUB_OUTPUT"
+            echo 'count=3' >> "$GITHUB_OUTPUT"
+          fi
+
   check-tickets:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        worker: [1, 2, 3]
-    if: matrix.worker == 1 || (inputs.test_alert != true && inputs.single_run != true)
+        worker: ${{ fromJson(needs.plan.outputs.workers) }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -81,10 +97,10 @@ jobs:
           if [ "${{ inputs.test_alert }}" = "true" ]; then
             python pcx_ticket_bot.py --test-alert
           elif [ "${{ inputs.single_run }}" = "true" ]; then
-            python pcx_ticket_bot.py --once --worker-id "${{ matrix.worker }}" --worker-count 1
+            python pcx_ticket_bot.py --once --worker-id "${{ matrix.worker }}" --worker-count "${{ needs.plan.outputs.count }}"
           else
             # 27-min loop across 3 staggered workers prevents 28-min AWS IP blackouts and 30-min queue drift
-            python pcx_ticket_bot.py --loop-minutes 27 --worker-id "${{ matrix.worker }}" --worker-count 3
+            python pcx_ticket_bot.py --loop-minutes 27 --worker-id "${{ matrix.worker }}" --worker-count "${{ needs.plan.outputs.count }}"
           fi
 
       - name: Save alerted shows state (prevent duplicate alerts)
