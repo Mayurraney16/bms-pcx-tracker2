@@ -16,16 +16,81 @@ on:
         required: false
         default: false
         type: boolean
+      probe:
+        description: "Diagnostic: probe browser engines across 3 IPs"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: pcx-ticket-check
+  group: ${{ inputs.probe && github.run_id || 'pcx-ticket-check' }}
   cancel-in-progress: false
 
 jobs:
+  probe:
+    if: inputs.probe == true
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [1, 2, 3]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Playwright Chromium & Firefox
+        run: |
+          pip install -q playwright
+          playwright install firefox
+      - name: Probe 4 browser modes live against BMS
+        run: |
+          xvfb-run -a --server-args="-screen 0 1920x1080x24" python - <<'EOF'
+          import time
+          from playwright.sync_api import sync_playwright
+
+          url = "https://in.bookmyshow.com/cinemas/hyderabad/prasads-multiplex-hyderabad/buytickets/PRHN/20261217"
+
+          def test_mode(name, fn):
+              try:
+                  with sync_playwright() as p:
+                      t0 = time.time()
+                      b, ctx = fn(p)
+                      pg = ctx.new_page()
+                      r = pg.goto(url, wait_until="domcontentloaded", timeout=15000)
+                      pg.wait_for_timeout(1200)
+                      st = r.status if r else None
+                      title = (pg.title() or "").strip()
+                      has_state = "window.__INITIAL_STATE__" in (pg.content() or "")
+                      ua = pg.evaluate("navigator.userAgent")
+                      ctx.close()
+                      b.close()
+                      print(f"MODE={name} | http={st} | state={has_state} | sec={time.time()-t0:.1f} | title={title[:60]} | ua={ua[:90]}")
+              except Exception as e:
+                  print(f"MODE={name} | ERR={e}")
+
+          test_mode("chrome-headless-direct", lambda p: (
+              b := p.chromium.launch(channel="chrome", headless=True, args=["--disable-blink-features=AutomationControlled", "--no-sandbox"]),
+              b.new_context(locale="en-IN", timezone_id="Asia/Kolkata")
+          ))
+          test_mode("chrome-headed-xvfb", lambda p: (
+              b := p.chromium.launch(channel="chrome", headless=False, args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--window-size=1920,1080"]),
+              b.new_context(viewport={"width": 1920, "height": 1080}, locale="en-IN", timezone_id="Asia/Kolkata")
+          ))
+          test_mode("firefox-headless", lambda p: (
+              b := p.firefox.launch(headless=True),
+              b.new_context(viewport={"width": 1920, "height": 1080}, locale="en-IN", timezone_id="Asia/Kolkata")
+          ))
+          test_mode("firefox-headed-xvfb", lambda p: (
+              b := p.firefox.launch(headless=False),
+              b.new_context(viewport={"width": 1920, "height": 1080}, locale="en-IN", timezone_id="Asia/Kolkata")
+          ))
+          EOF
+
   plan:
+    if: inputs.probe != true
     runs-on: ubuntu-latest
     outputs:
       workers: ${{ steps.set-workers.outputs.workers }}
