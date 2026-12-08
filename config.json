@@ -12,11 +12,11 @@
   "polling_interval_seconds": 10,
   "venue_code": "PRHN",
   "language": "English",
-  "pcx_only": false,
+  "pcx_only": true,
   "target_dates": [
-    "20261217",
     "20261218",
     "20261219",
-    "20261220"
+    "20261220",
+    "20261217"
   ]
 }
