@@ -423,12 +423,17 @@ STEALTH_PROFILES = [
     {"viewport": {"width": 1366, "height": 768}},
 ]
 
-STEALTH_INIT_SCRIPT = """
+STEALTH_INIT_SCRIPT_CHROME = """
 Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
 Object.defineProperty(navigator, 'languages', {get: () => ['en-IN', 'en-US', 'en']});
 if (!window.chrome) {
     window.chrome = {runtime: {}};
 }
+"""
+
+STEALTH_INIT_SCRIPT_FIREFOX = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+Object.defineProperty(navigator, 'languages', {get: () => ['en-IN', 'en-US', 'en']});
 """
 
 
@@ -566,9 +571,9 @@ def is_cloudflare_challenge(text: str) -> bool:
 
 
 class ShowFetcher:
-    """Persistent curl_cffi + Playwright Chromium fetcher that preserves Cloudflare cookies."""
+    """Multi-engine Playwright fetcher (Firefox primary + Chrome fallback) preserving healthy sessions."""
 
-    def __init__(self, dump_details: bool = False) -> None:
+    def __init__(self, dump_details: bool = False, preferred_engine: str = "firefox") -> None:
         self.profile_idx = 0
         self.cffi_session = None
         self.cffi_failures = 0
@@ -580,6 +585,8 @@ class ShowFetcher:
         self.last_cycle_blocked = 0
         self.dump_details = dump_details
         self.dumped_dates: Set[str] = set()
+        self.engine = preferred_engine if preferred_engine in ("firefox", "chrome") else "firefox"
+        self.active_engine = self.engine
 
         self.pw_inst = None
         self.browser = None
@@ -605,6 +612,13 @@ class ShowFetcher:
             )
             self.logged_cache_header = True
 
+    def switch_engine(self) -> str:
+        """Toggle between Firefox and Chrome TLS/browser fingerprints when blocked."""
+        self.close_browser_only()
+        self.engine = "chrome" if self.engine == "firefox" else "firefox"
+        self.logged_cache_header = False
+        return self.engine
+
     def _ensure_browser(self) -> None:
         if not HAS_PLAYWRIGHT or self.browser is not None:
             return
@@ -616,18 +630,23 @@ class ShowFetcher:
         ]
         try:
             self.pw_inst = sync_playwright().start()
-            # Prefer pre-installed Chrome when available (faster CI setup + real Chrome binary)
-            for launch_opts in (
-                {"channel": "chrome", "headless": HEADLESS, "args": launch_args},
-                {"headless": HEADLESS, "args": launch_args},
-            ):
+            attempts = (
+                [("firefox", {}), ("chrome", {"channel": "chrome", "args": launch_args}), ("chromium", {"args": launch_args})]
+                if self.engine == "firefox"
+                else [("chrome", {"channel": "chrome", "args": launch_args}), ("chromium", {"args": launch_args}), ("firefox", {})]
+            )
+            for label, opts in attempts:
                 try:
-                    self.browser = self.pw_inst.chromium.launch(**launch_opts)
-                    log.info("Launched Playwright browser (%s).", launch_opts.get("channel", "bundled-chromium"))
+                    if label == "firefox":
+                        self.browser = self.pw_inst.firefox.launch(headless=HEADLESS, **opts)
+                    else:
+                        self.browser = self.pw_inst.chromium.launch(headless=HEADLESS, **opts)
+                    self.active_engine = "firefox" if label == "firefox" else "chrome"
+                    log.info("Launched Playwright browser (%s).", label)
                     return
                 except Exception:
                     continue
-            raise RuntimeError("No Chrome or Chromium browser binary available.")
+            raise RuntimeError("No Firefox, Chrome, or Chromium browser binary available.")
         except Exception as exc:
             log.warning("Could not start Playwright browser: %s", exc)
             self.browser = None
@@ -637,56 +656,23 @@ class ShowFetcher:
         if self.browser is None or self.context is not None:
             return
         prof = self._current_profile()
-        ua = build_consistent_user_agent(self.browser.version)
-        self.context = self.browser.new_context(
-            user_agent=ua,
-            viewport=prof["viewport"],
-            locale="en-IN",
-            timezone_id="Asia/Kolkata",
+        ctx_kwargs = {
+            "viewport": prof["viewport"],
+            "locale": "en-IN",
+            "timezone_id": "Asia/Kolkata",
+        }
+        if self.active_engine == "chrome":
+            ctx_kwargs["user_agent"] = build_consistent_user_agent(self.browser.version)
+        self.context = self.browser.new_context(**ctx_kwargs)
+        self.context.add_init_script(
+            STEALTH_INIT_SCRIPT_FIREFOX if self.active_engine == "firefox" else STEALTH_INIT_SCRIPT_CHROME
         )
-        self.context.add_init_script(STEALTH_INIT_SCRIPT)
-        self.context_warmed = False
+        self.context_warmed = True
         self.context_healthy = False
 
     def _warmup_context(self) -> bool:
-        """Visit BookMyShow Hyderabad page once per context so city + Cloudflare cookies exist."""
-        if self.context is None:
-            return False
-        if self.context_warmed:
-            return True
-        self.context_warmed = True
-        page = None
-        try:
-            page = self.context.new_page()
-            resp = page.goto(
-                "https://in.bookmyshow.com/explore/home/hyderabad",
-                wait_until="domcontentloaded",
-                timeout=12000,
-            )
-            if resp is not None and resp.status in (403, 429, 503):
-                log.warning("Playwright warmup hit Cloudflare HTTP %s on Hyderabad home.", resp.status)
-                return False
-            deadline = time.time() + 5.0
-            page.wait_for_timeout(500)
-            while True:
-                title = (page.title() or "").lower()
-                if "attention required" in title or "blocked site" in title:
-                    log.warning("Playwright warmup blocked by Cloudflare (%s).", title or "403")
-                    return False
-                if "just a moment" not in title:
-                    return True
-                if time.time() >= deadline:
-                    log.warning("Playwright warmup JS challenge timed out.")
-                    return False
-                page.wait_for_timeout(400)
-        except Exception:
-            return True
-        finally:
-            if page is not None:
-                try:
-                    page.close()
-                except Exception:
-                    pass
+        """Warmup is skipped on cold direct buytickets calls so explore/home 403s never block fetching."""
+        return self.context is not None
 
     def _rotate_context(self) -> None:
         """Discard blocked browser cookies/fingerprint and rotate to next stealth profile."""
@@ -1067,6 +1053,8 @@ def main() -> None:
     parser.add_argument("--test-alert", action="store_true", help="Send a test alert and exit.")
     parser.add_argument("--once", action="store_true", help="Run a single check cycle and exit.")
     parser.add_argument("--loop-minutes", type=int, default=0, help="Run continuous loop for N minutes.")
+    parser.add_argument("--until-epoch", type=int, default=0, help="Stop cleanly at this Unix timestamp (half-hour slot alignment).")
+    parser.add_argument("--engine", choices=["auto", "firefox", "chrome"], default="auto", help="Preferred browser engine.")
     parser.add_argument("--worker-id", type=int, default=int(os.getenv("BMS_WORKER_ID", "1")), help="Worker index (1-based).")
     parser.add_argument("--worker-count", type=int, default=int(os.getenv("BMS_WORKER_COUNT", "1")), help="Total parallel workers.")
     parser.add_argument("--sync-state", action="store_true", help="Merge and push alerted_shows.json cleanly, then exit.")
@@ -1082,13 +1070,17 @@ def main() -> None:
 
     worker_id = max(1, args.worker_id)
     worker_count = max(worker_id, args.worker_count)
-    start_stagger = (worker_id - 1) * 3.0
-    alert_stagger = (worker_id - 1) * 4.0
+    start_stagger = (worker_id - 1) * 2.0
+    alert_stagger = (worker_id - 1) * 2.5
+    preferred_engine = (
+        args.engine if args.engine != "auto" else ("chrome" if worker_count >= 4 and worker_id == worker_count else "firefox")
+    )
 
     log.info(
-        "Starting Prasads Watcher [Worker %d/%d] (Mode: %s | PCX Only: %s | Dates: %s | Interval: %ss)",
+        "Starting Prasads Watcher [Worker %d/%d | Engine: %s] (Mode: %s | PCX Only: %s | Dates: %s | Interval: %ss)",
         worker_id,
         worker_count,
+        preferred_engine,
         ALERT_MODE,
         PCX_ONLY,
         [d[0] for d in TARGET_DATES],
@@ -1098,7 +1090,7 @@ def main() -> None:
         time.sleep(start_stagger)
 
     alerted_shows = load_alerted_shows()
-    fetcher = ShowFetcher(dump_details=args.once)
+    fetcher = ShowFetcher(dump_details=args.once, preferred_engine=preferred_engine)
 
     try:
         if args.once:
@@ -1107,6 +1099,14 @@ def main() -> None:
 
         start_time = time.time()
         max_duration = args.loop_minutes * 60 if args.loop_minutes > 0 else 0
+        stop_deadline: Optional[float] = None
+        if args.until_epoch > 0:
+            stop_deadline = float(args.until_epoch)
+            if max_duration > 0:
+                stop_deadline = min(stop_deadline, start_time + max_duration)
+        elif max_duration > 0:
+            stop_deadline = start_time + max_duration
+
         total_ok = 0
         consecutive_blocked_cycles = 0
 
@@ -1115,8 +1115,8 @@ def main() -> None:
                 log.info("Target date window passed. Exiting.")
                 break
 
-            if max_duration > 0 and (time.time() - start_time + 15) >= max_duration:
-                log.info("Completed %s-minute monitoring window.", args.loop_minutes)
+            if stop_deadline is not None and (time.time() + 10) >= stop_deadline:
+                log.info("Completed scheduled monitoring slot. Exiting cleanly.")
                 break
 
             if not has_internet_connection():
@@ -1133,22 +1133,23 @@ def main() -> None:
             if fetcher.last_cycle_ok == 0 and fetcher.last_cycle_blocked > 0:
                 consecutive_blocked_cycles += 1
                 if consecutive_blocked_cycles % 2 == 0:
-                    fetcher.close_browser_only()
-                if total_ok == 0 and consecutive_blocked_cycles >= 5 and worker_id < worker_count:
+                    new_eng = fetcher.switch_engine()
+                    log.info("Switched browser engine to %s after %d blocked cycles.", new_eng, consecutive_blocked_cycles)
+                if total_ok == 0 and consecutive_blocked_cycles >= 10 and worker_id <= max(1, worker_count - 2):
                     log.warning(
-                        "Worker %d/%d appears permanently Cloudflare-blocked (0 successes across %d cycles); yielding to sibling workers.",
+                        "Worker %d/%d appears permanently Cloudflare-blocked across both engines (%d cycles); yielding to sibling workers.",
                         worker_id,
                         worker_count,
                         consecutive_blocked_cycles,
                     )
                     break
-                sleep_s = min(12 * consecutive_blocked_cycles, 45)
+                sleep_s = min(15 * consecutive_blocked_cycles, 40)
             else:
                 consecutive_blocked_cycles = 0
                 sleep_s = CHECK_INTERVAL_SECONDS
 
-            if max_duration > 0 and (time.time() - start_time + sleep_s) >= max_duration:
-                log.info("Completed %s-minute monitoring window.", args.loop_minutes)
+            if stop_deadline is not None and (time.time() + sleep_s) >= stop_deadline:
+                log.info("Completed scheduled monitoring slot. Exiting cleanly.")
                 break
 
             time.sleep(sleep_s)
