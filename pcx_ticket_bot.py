@@ -28,7 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -172,12 +172,19 @@ def has_internet_connection(timeout: float = 5.0) -> bool:
     return False
 
 
+def parse_alerted_shows_json(raw_text: str) -> Set[str]:
+    try:
+        data = json.loads(raw_text)
+        return set(data.get("alerted_shows", []))
+    except Exception:
+        return set()
+
+
 def load_alerted_shows() -> Set[str]:
     if not STATE_FILE.exists():
         return set()
     try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        return set(data.get("alerted_shows", []))
+        return parse_alerted_shows_json(STATE_FILE.read_text(encoding="utf-8"))
     except Exception:
         return set()
 
@@ -224,21 +231,57 @@ def make_show_key(
     return f"{date_code}|{clean_time}|{clean_screen}"
 
 
-def git_commit_and_push_state() -> None:
-    """Immediately commit and push alerted_shows.json in GitHub Actions so other runs never miss it."""
+def fetch_remote_alerted_shows() -> Optional[Set[str]]:
+    """Fetch origin/main:alerted_shows.json without mutating local git history (conflict-free)."""
+    try:
+        import subprocess
+        if not os.getenv("GITHUB_ACTIONS"):
+            return None
+        subprocess.run(["git", "fetch", "--quiet", "origin", "main"], check=False, timeout=15)
+        res = subprocess.run(
+            ["git", "show", "origin/main:alerted_shows.json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return parse_alerted_shows_json(res.stdout)
+    except Exception as exc:
+        log.warning("Could not fetch remote alerted_shows.json: %s", exc)
+    return None
+
+
+def git_commit_and_push_state(alerted_shows: Optional[Set[str]] = None) -> None:
+    """Merge local and remote alerted_shows.json cleanly and push to main (retries on race)."""
     try:
         import subprocess
         if not os.getenv("GITHUB_ACTIONS"):
             return
+        local_shows: Set[str] = set(alerted_shows) if alerted_shows is not None else load_alerted_shows()
         subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=False)
         subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=False)
-        subprocess.run(["git", "add", "alerted_shows.json"], check=False)
-        diff = subprocess.run(["git", "diff", "--cached", "--quiet"])
-        if diff.returncode != 0:
+
+        for attempt in range(3):
+            remote_shows = fetch_remote_alerted_shows()
+            if remote_shows:
+                local_shows |= remote_shows
+            save_alerted_shows(local_shows)
+            subprocess.run(["git", "add", "alerted_shows.json"], check=False)
+            diff = subprocess.run(["git", "diff", "--cached", "--quiet"])
+            if diff.returncode == 0:
+                if alerted_shows is not None:
+                    alerted_shows |= local_shows
+                return
             subprocess.run(["git", "commit", "-m", "chore: auto-save alerted shows [skip ci]"], check=False)
-            subprocess.run(["git", "pull", "--rebase", "origin", "main"], check=False)
-            subprocess.run(["git", "push", "origin", "main"], check=False)
-            log.info("alerted_shows.json successfully committed and pushed to GitHub.")
+            push = subprocess.run(["git", "push", "origin", "main"], capture_output=True, text=True, check=False)
+            if push.returncode == 0:
+                if alerted_shows is not None:
+                    alerted_shows |= local_shows
+                log.info("alerted_shows.json successfully committed and pushed to GitHub.")
+                return
+            log.info("Git push raced with sibling worker (attempt %d/3); merging state and retrying...", attempt + 1)
+            subprocess.run(["git", "reset", "--hard", "origin/main"], check=False)
     except Exception as exc:
         log.warning("Could not auto-push alerted_shows.json: %s", exc)
 
@@ -493,8 +536,7 @@ def parse_shows_from_initial_state(
                     continue
 
                 avail_code = str(sh.get("AvailStatus") if sh.get("AvailStatus") is not None else "").strip()
-                cat_range = str(sh.get("CategoryRange") or "").strip()
-                is_bookable = not (avail_code == "0" and cat_range == "")
+                is_bookable = avail_code != "0"
                 avail_text = avail_map.get(avail_code, "Open")
                 min_price = str(sh.get("MinPrice") or "").split(".")[0].strip()
 
@@ -533,6 +575,9 @@ class ShowFetcher:
         self.cffi_cooldown_until = float("inf")
         self.logged_cache_header = False
         self.context_warmed = False
+        self.context_healthy = False
+        self.last_cycle_ok = 0
+        self.last_cycle_blocked = 0
         self.dump_details = dump_details
         self.dumped_dates: Set[str] = set()
 
@@ -601,25 +646,41 @@ class ShowFetcher:
         )
         self.context.add_init_script(STEALTH_INIT_SCRIPT)
         self.context_warmed = False
+        self.context_healthy = False
 
-    def _warmup_context(self) -> None:
+    def _warmup_context(self) -> bool:
         """Visit BookMyShow Hyderabad page once per context so city + Cloudflare cookies exist."""
-        if self.context is None or self.context_warmed:
-            return
+        if self.context is None:
+            return False
+        if self.context_warmed:
+            return True
         self.context_warmed = True
         page = None
         try:
             page = self.context.new_page()
-            page.goto("https://in.bookmyshow.com/explore/home/hyderabad", wait_until="domcontentloaded", timeout=12000)
-            deadline = time.time() + 3.0
-            page.wait_for_timeout(600)
-            while time.time() < deadline:
+            resp = page.goto(
+                "https://in.bookmyshow.com/explore/home/hyderabad",
+                wait_until="domcontentloaded",
+                timeout=12000,
+            )
+            if resp is not None and resp.status in (403, 429, 503):
+                log.warning("Playwright warmup hit Cloudflare HTTP %s on Hyderabad home.", resp.status)
+                return False
+            deadline = time.time() + 5.0
+            page.wait_for_timeout(500)
+            while True:
                 title = (page.title() or "").lower()
+                if "attention required" in title or "blocked site" in title:
+                    log.warning("Playwright warmup blocked by Cloudflare (%s).", title or "403")
+                    return False
                 if "just a moment" not in title:
-                    break
+                    return True
+                if time.time() >= deadline:
+                    log.warning("Playwright warmup JS challenge timed out.")
+                    return False
                 page.wait_for_timeout(400)
         except Exception:
-            pass
+            return True
         finally:
             if page is not None:
                 try:
@@ -722,7 +783,8 @@ class ShowFetcher:
         self._ensure_context()
         if self.context is None:
             return "error", []
-        self._warmup_context()
+        if not self._warmup_context():
+            return "blocked", []
 
         page = None
         try:
@@ -754,6 +816,7 @@ class ShowFetcher:
                 if "window.__INITIAL_STATE__" in html:
                     state = extract_initial_state(html)
                     if state:
+                        self.context_healthy = True
                         self._sync_cookies_to_cffi()
                         return "ok", parse_shows_from_initial_state(
                             state, date_code, dump_details=self._should_dump(date_code)
@@ -781,6 +844,7 @@ class ShowFetcher:
                             "screen": "PCX / Infinity Vision (Screen 6)" if is_pcx else "Prasads Screen",
                             "is_pcx": is_pcx,
                         })
+                self.context_healthy = True
                 return "ok", shows
             return "blocked", []
         except Exception as exc:
@@ -796,15 +860,21 @@ class ShowFetcher:
                     pass
 
     def fetch_shows(self, url: str, date_code: str) -> Tuple[str, List[Dict[str, object]]]:
-        """Fetch shows via persistent stealth browser context, rotating once if blocked."""
+        """Fetch shows via persistent stealth browser context, preserving proven healthy sessions."""
+        was_healthy = self.context_healthy
         status, shows = self._fetch_via_playwright_once(url, date_code)
         if status == "ok":
             return "ok", shows
 
-        # Brief pause before rotating & retrying once to let Cloudflare burst rate limits settle
         if status == "blocked":
-            time.sleep(1.2)
-            log.info("Rotating stealth browser session and retrying %s immediately...", date_code)
+            if was_healthy:
+                time.sleep(1.0)
+                log.info("Transient block on healthy session; retrying %s once before rotating...", date_code)
+                status, shows = self._fetch_via_playwright_once(url, date_code)
+                if status == "ok":
+                    return "ok", shows
+            time.sleep(1.5)
+            log.info("Rotating stealth browser session and retrying %s...", date_code)
             self._rotate_context()
             status, shows = self._fetch_via_playwright_once(url, date_code)
             return status, shows
@@ -871,14 +941,23 @@ def filter_new_shows(
     return new_items
 
 
-def run_check_cycle(alerted_shows: Set[str], fetcher: Optional[ShowFetcher] = None) -> bool:
+def run_check_cycle(
+    alerted_shows: Set[str],
+    fetcher: Optional[ShowFetcher] = None,
+    alert_stagger_seconds: float = 0.0,
+) -> bool:
     found_new = False
+    ok_dates = 0
+    blocked_dates = 0
     own_fetcher = fetcher is None
     if fetcher is None:
         fetcher = ShowFetcher()
 
     try:
         for idx, (date_code, date_label) in enumerate(TARGET_DATES):
+            if idx > 0 and not fetcher.context_healthy and ok_dates == 0 and blocked_dates > 0:
+                log.info("Skipping remaining dates this cycle because session is cold-blocked.")
+                break
             if idx > 0:
                 time.sleep(0.35)
             try:
@@ -887,9 +966,12 @@ def run_check_cycle(alerted_shows: Set[str], fetcher: Optional[ShowFetcher] = No
 
                 status, shows = fetcher.fetch_shows(url, date_code)
                 if status != "ok":
+                    if status == "blocked":
+                        blocked_dates += 1
                     log.info("No shows parsed for %s (fetch status: %s).", date_label, status)
                     continue
 
+                ok_dates += 1
                 new_items = filter_new_shows(date_code, shows, alerted_shows)
                 if not new_items:
                     locked_cnt = sum(1 for s in shows if not bool(s.get("is_bookable", True)))
@@ -900,6 +982,18 @@ def run_check_cycle(alerted_shows: Set[str], fetcher: Optional[ShowFetcher] = No
                         locked_cnt,
                     )
                     continue
+
+                # Wait briefly on backup workers, then merge origin/main state so healthy primary wins
+                if alert_stagger_seconds > 0:
+                    time.sleep(alert_stagger_seconds)
+                remote_shows = fetch_remote_alerted_shows()
+                if remote_shows:
+                    alerted_shows |= remote_shows
+                    save_alerted_shows(alerted_shows)
+                    new_items = filter_new_shows(date_code, shows, alerted_shows)
+                    if not new_items:
+                        log.info("Shows for %s were already alerted by sibling worker; skipping duplicate.", date_label)
+                        continue
 
                 found_new = True
                 has_screen6 = any(bool(sh.get("is_screen6")) for _, sh in new_items)
@@ -930,11 +1024,13 @@ def run_check_cycle(alerted_shows: Set[str], fetcher: Optional[ShowFetcher] = No
                 if movie_urls:
                     extra_links = "\n\n🎬 Direct Movie Booking Link:\n" + "\n".join(movie_urls)
 
+                detected_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b %I:%M:%S %p IST")
                 msg = (
                     f"{header}\n\n"
                     f"🎬 Movie: Avengers: Doomsday (English)\n"
                     f"📍 Venue: Prasads Multiplex, Hyderabad\n"
                     f"📅 Date: {date_label}\n"
+                    f"🕒 Detected: {detected_ist}\n"
                     f"⏰ Bookable Shows:\n" + "\n".join(lines) + f"\n\n🔗 Book at Prasads:\n{url}"
                     + extra_links
                     + "\n\n💡 Tip: Long-press link -> Open in Chrome or BookMyShow App (Telegram browser may get blocked)."
@@ -948,12 +1044,14 @@ def run_check_cycle(alerted_shows: Set[str], fetcher: Optional[ShowFetcher] = No
                         alerted_shows.add(f"{date_code}|{str(sh['time']).upper()}|{raw_attr.upper()}")
                         alerted_shows.add(f"{date_code}|{str(sh['time']).upper()}|{scr_name.upper()}")
                     save_alerted_shows(alerted_shows)
-                    git_commit_and_push_state()
+                    git_commit_and_push_state(alerted_shows)
                 else:
                     log.warning("Alert delivery failed for %s; will retry next cycle.", date_label)
             except Exception as date_exc:
                 log.error("Unexpected error checking date %s (%s): %s", date_label, date_code, date_exc)
     finally:
+        fetcher.last_cycle_ok = ok_dates
+        fetcher.last_cycle_blocked = blocked_dates
         if own_fetcher:
             fetcher.close()
 
@@ -969,33 +1067,56 @@ def main() -> None:
     parser.add_argument("--test-alert", action="store_true", help="Send a test alert and exit.")
     parser.add_argument("--once", action="store_true", help="Run a single check cycle and exit.")
     parser.add_argument("--loop-minutes", type=int, default=0, help="Run continuous loop for N minutes.")
+    parser.add_argument("--worker-id", type=int, default=int(os.getenv("BMS_WORKER_ID", "1")), help="Worker index (1-based).")
+    parser.add_argument("--worker-count", type=int, default=int(os.getenv("BMS_WORKER_COUNT", "1")), help="Total parallel workers.")
+    parser.add_argument("--sync-state", action="store_true", help="Merge and push alerted_shows.json cleanly, then exit.")
     args = parser.parse_args()
+
+    if args.sync_state:
+        git_commit_and_push_state()
+        sys.exit(0)
 
     if args.test_alert:
         ok = send_alert("🎬 Test alert from Prasads Ticket Bot: Notifications are working!")
         sys.exit(0 if ok else 1)
 
+    worker_id = max(1, args.worker_id)
+    worker_count = max(worker_id, args.worker_count)
+    start_stagger = (worker_id - 1) * 3.0
+    alert_stagger = (worker_id - 1) * 4.0
+
     log.info(
-        "Starting Prasads Watcher (Mode: %s | PCX Only: %s | Dates: %s | Interval: %ss)",
+        "Starting Prasads Watcher [Worker %d/%d] (Mode: %s | PCX Only: %s | Dates: %s | Interval: %ss)",
+        worker_id,
+        worker_count,
         ALERT_MODE,
         PCX_ONLY,
         [d[0] for d in TARGET_DATES],
         CHECK_INTERVAL_SECONDS,
     )
+    if start_stagger > 0 and not args.once:
+        time.sleep(start_stagger)
+
     alerted_shows = load_alerted_shows()
     fetcher = ShowFetcher(dump_details=args.once)
 
     try:
         if args.once:
-            run_check_cycle(alerted_shows, fetcher=fetcher)
+            run_check_cycle(alerted_shows, fetcher=fetcher, alert_stagger_seconds=0.0)
             return
 
         start_time = time.time()
         max_duration = args.loop_minutes * 60 if args.loop_minutes > 0 else 0
+        total_ok = 0
+        consecutive_blocked_cycles = 0
 
         while True:
             if datetime.now() > datetime(2026, 12, 20, 23, 59, 59):
                 log.info("Target date window passed. Exiting.")
+                break
+
+            if max_duration > 0 and (time.time() - start_time + 15) >= max_duration:
+                log.info("Completed %s-minute monitoring window.", args.loop_minutes)
                 break
 
             if not has_internet_connection():
@@ -1004,15 +1125,33 @@ def main() -> None:
                 continue
 
             try:
-                run_check_cycle(alerted_shows, fetcher=fetcher)
+                run_check_cycle(alerted_shows, fetcher=fetcher, alert_stagger_seconds=alert_stagger)
             except Exception as exc:
                 log.error("Unexpected error in check cycle: %s", exc)
 
-            if max_duration > 0 and (time.time() - start_time) >= max_duration:
+            total_ok += fetcher.last_cycle_ok
+            if fetcher.last_cycle_ok == 0 and fetcher.last_cycle_blocked > 0:
+                consecutive_blocked_cycles += 1
+                if consecutive_blocked_cycles % 2 == 0:
+                    fetcher.close_browser_only()
+                if total_ok == 0 and consecutive_blocked_cycles >= 5 and worker_id < worker_count:
+                    log.warning(
+                        "Worker %d/%d appears permanently Cloudflare-blocked (0 successes across %d cycles); yielding to sibling workers.",
+                        worker_id,
+                        worker_count,
+                        consecutive_blocked_cycles,
+                    )
+                    break
+                sleep_s = min(12 * consecutive_blocked_cycles, 45)
+            else:
+                consecutive_blocked_cycles = 0
+                sleep_s = CHECK_INTERVAL_SECONDS
+
+            if max_duration > 0 and (time.time() - start_time + sleep_s) >= max_duration:
                 log.info("Completed %s-minute monitoring window.", args.loop_minutes)
                 break
 
-            time.sleep(CHECK_INTERVAL_SECONDS)
+            time.sleep(sleep_s)
     finally:
         fetcher.close()
 
