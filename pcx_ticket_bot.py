@@ -101,24 +101,29 @@ SCREEN_KEYWORDS = [
     "pcx screen",
     "pcx hdr",
     "pcx",
-    "infinity vision",
     "infinity vision 3d",
     "ms infinity vision",
-    "infinity",
     "screen 6",
     "screen-6",
     "scr 6",
 ]
 
-# False = alert for ANY new showtime (PCX tagged prominently); True = PCX only
-PCX_ONLY = cfg("BMS_PCX_ONLY", "pcx_only", "false").lower() == "true"
+# True = skip 2D / standard screens (alert for PCX Screen 6, PCX HDR, Infinity Vision 3D only)
+PCX_ONLY = cfg("BMS_PCX_ONLY", "pcx_only", "true").lower() == "true"
 
 DEFAULT_DATES = [
-    ("20261217", "Thu, 17 Dec 2026"),
     ("20261218", "Fri, 18 Dec 2026"),
     ("20261219", "Sat, 19 Dec 2026"),
     ("20261220", "Sun, 20 Dec 2026"),
+    ("20261217", "Thu, 17 Dec 2026"),
 ]
+
+# Priority VIP target slots for Screen 6 PCX (minutes since midnight, ±10-15 min tolerance)
+VIP_TARGET_WINDOWS: Dict[str, List[Tuple[int, int]]] = {
+    "20261218": [(23 * 60 + 20, 23 * 60 + 50)],
+    "20261219": [(17 * 60 + 5, 17 * 60 + 30), (23 * 60 + 20, 23 * 60 + 50)],
+    "20261220": [(17 * 60 + 5, 17 * 60 + 30)],
+}
 
 
 def load_target_dates() -> List[Tuple[str, str]]:
@@ -212,6 +217,35 @@ def format_show_time(raw_time: str) -> str:
         except Exception:
             pass
     return raw.upper()
+
+
+def parse_minutes_of_day(raw_time: str) -> Optional[int]:
+    """Convert '202612191715' or '05:15 PM' into minutes since midnight."""
+    formatted = format_show_time(raw_time)
+    m = re.match(r"^(\d{1,2}):(\d{2})\s*(AM|PM)$", formatted.strip(), re.IGNORECASE)
+    if not m:
+        return None
+    hh = int(m.group(1))
+    mm = int(m.group(2))
+    period = m.group(3).upper()
+    if period == "AM":
+        hh = 0 if hh == 12 else hh
+    else:
+        hh = 12 if hh == 12 else hh + 12
+    return hh * 60 + mm
+
+
+def is_vip_target_show(date_code: str, show_time: str, is_screen6: bool) -> bool:
+    """Return True for priority Screen 6 PCX slots (Dec 18 11:35 PM, Dec 19 5:15/11:35 PM, Dec 20 5:15 PM)."""
+    if not is_screen6:
+        return False
+    windows = VIP_TARGET_WINDOWS.get(date_code)
+    if not windows:
+        return False
+    mins = parse_minutes_of_day(show_time)
+    if mins is None:
+        return False
+    return any(lo <= mins <= hi for lo, hi in windows)
 
 
 def make_show_key(
@@ -546,6 +580,7 @@ def parse_shows_from_initial_state(
                 min_price = str(sh.get("MinPrice") or "").split(".")[0].strip()
 
                 show_time = (sh.get("ShowTimeDisplay") or sh.get("ShowDateTime") or "Open").strip()
+                vip_target = is_vip_target_show(date_code, show_time, is_screen6)
                 movie_url = ""
                 if ev_url and ev_code:
                     movie_url = f"https://in.bookmyshow.com/movies/hyderabad/{ev_url}/buytickets/{ev_code}/{date_code}"
@@ -557,6 +592,7 @@ def parse_shows_from_initial_state(
                     "screen_name": screen_name or raw_attr or "Standard",
                     "is_pcx": is_pcx,
                     "is_screen6": is_screen6,
+                    "is_vip_target": vip_target,
                     "is_bookable": is_bookable,
                     "avail_label": avail_text,
                     "min_price": min_price,
@@ -981,10 +1017,20 @@ def run_check_cycle(
                         log.info("Shows for %s were already alerted by sibling worker; skipping duplicate.", date_label)
                         continue
 
+                new_items.sort(
+                    key=lambda item: (
+                        not bool(item[1].get("is_vip_target")),
+                        not bool(item[1].get("is_screen6")),
+                        str(item[1].get("time")),
+                    )
+                )
                 found_new = True
+                has_vip = any(bool(sh.get("is_vip_target")) for _, sh in new_items)
                 has_screen6 = any(bool(sh.get("is_screen6")) for _, sh in new_items)
                 has_pcx = any(bool(sh.get("is_pcx")) for _, sh in new_items)
-                if has_screen6:
+                if has_vip:
+                    header = "🚨💎🎯 [VIP PCX SCREEN 6 TARGET OPEN!] 🎯💎🚨"
+                elif has_screen6:
                     header = "🚨🔥 [TRUE PCX SCREEN 6 OPEN FOR BOOKING!] 🔥🚨"
                 elif has_pcx:
                     header = "🎥 [PRASADS INFINITY / HDR SCREEN OPEN!] 🎥"
@@ -997,7 +1043,9 @@ def run_check_cycle(
                     display_time = format_show_time(str(sh["time"]))
                     avail_lbl = str(sh.get("avail_label") or "Open")
                     price_str = f" ₹{sh['min_price']}" if sh.get("min_price") else ""
-                    if sh.get("is_screen6"):
+                    if sh.get("is_vip_target"):
+                        tag = f"🎯 [VIP TARGET — SCREEN 6 PCX] ({avail_lbl}{price_str})"
+                    elif sh.get("is_screen6"):
                         tag = f"[SCREEN 6 — PCX MAIN] ({avail_lbl}{price_str})"
                     else:
                         tag = f"[{sh['screen']}] ({avail_lbl}{price_str})"
