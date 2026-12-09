@@ -2,7 +2,7 @@
 """
 BookMyShow Ticket Watcher — Prasads Multiplex, Hyderabad
 --------------------------------------------------------
-Monitors Avengers: Doomsday (English) across Dec 17–20, 2026 on BookMyShow.
+Monitors Avengers: Doomsday (English) across Dec 17–24, 2026 on BookMyShow.
 
 Key fixes in this version:
   1. Per-showtime/screen tracking (alerted_shows.json) so standard or
@@ -117,14 +117,25 @@ DEFAULT_DATES = [
     ("20261218", "Fri, 18 Dec 2026"),
     ("20261219", "Sat, 19 Dec 2026"),
     ("20261220", "Sun, 20 Dec 2026"),
+    ("20261221", "Mon, 21 Dec 2026"),
+    ("20261222", "Tue, 22 Dec 2026"),
+    ("20261223", "Wed, 23 Dec 2026"),
+    ("20261224", "Thu, 24 Dec 2026"),
     ("20261217", "Thu, 17 Dec 2026"),
 ]
 
+_EVENING_WINDOW = (15 * 60 + 45, 19 * 60 + 15)    # ~3:45 PM - 7:15 PM (near 5:15 PM)
+_LATENIGHT_WINDOW = (21 * 60 + 45, 23 * 60 + 59)  # ~9:45 PM - 11:59 PM (near 11:35 PM)
+
 # Priority VIP target slots for Screen 6 PCX (broad nearby evening & late-night windows for Dune release shifts)
 VIP_TARGET_WINDOWS: Dict[str, List[Tuple[int, int]]] = {
-    "20261218": [(21 * 60 + 45, 23 * 60 + 59)],                              # ~9:45 PM - 11:59 PM (near 11:35 PM)
-    "20261219": [(15 * 60 + 45, 19 * 60 + 15), (21 * 60 + 45, 23 * 60 + 59)],# ~3:45 PM - 7:15 PM & 9:45 PM - 11:59 PM
-    "20261220": [(15 * 60 + 45, 19 * 60 + 15)],                              # ~3:45 PM - 7:15 PM (near 5:15 PM)
+    "20261218": [_LATENIGHT_WINDOW],
+    "20261219": [_EVENING_WINDOW, _LATENIGHT_WINDOW],
+    "20261220": [_EVENING_WINDOW],
+    "20261221": [_EVENING_WINDOW, _LATENIGHT_WINDOW],
+    "20261222": [_EVENING_WINDOW, _LATENIGHT_WINDOW],
+    "20261223": [_EVENING_WINDOW, _LATENIGHT_WINDOW],
+    "20261224": [_EVENING_WINDOW, _LATENIGHT_WINDOW],
 }
 
 
@@ -1219,10 +1230,13 @@ def main() -> None:
         total_ok = 0
         consecutive_blocked_cycles = 0
         cycles_since_recycle = 0
+        last_target_dt = max(
+            datetime.strptime(code, "%Y%m%d") for code, _ in TARGET_DATES
+        ).replace(hour=23, minute=59, second=59)
 
         while True:
-            if datetime.now() > datetime(2026, 12, 20, 23, 59, 59):
-                log.info("Target date window passed. Exiting.")
+            if datetime.now() > last_target_dt:
+                log.info("Target date window passed (%s). Exiting.", last_target_dt.strftime("%Y-%m-%d"))
                 break
 
             if stop_deadline is not None and (time.time() + 10) >= stop_deadline:
@@ -1240,7 +1254,7 @@ def main() -> None:
                 log.error("Unexpected error in check cycle: %s", exc)
 
             cycles_since_recycle += 1
-            if cycles_since_recycle >= 25:
+            if cycles_since_recycle >= 15:
                 log.info("Recycling browser after %d cycles to prevent Playwright IPC freeze.", cycles_since_recycle)
                 fetcher.close_browser_only()
                 cycles_since_recycle = 0
